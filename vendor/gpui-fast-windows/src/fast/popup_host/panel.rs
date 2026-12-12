@@ -303,7 +303,12 @@ fn handle_input(
             Some(LRESULT(0))
         }
         WM_NCDESTROY => {
-            HELD.with_borrow_mut(|held| held.retain(|(popup, _)| *popup != hwnd.0 as isize));
+            // Dropping the thread-local host pool destroys its input windows.
+            // HELD may already have been dropped during thread shutdown.
+            let _ = HELD.try_with(|held| {
+                held.borrow_mut()
+                    .retain(|(popup, _)| *popup != hwnd.0 as isize);
+            });
             None
         }
         WM_MOUSELEAVE => {
@@ -466,7 +471,8 @@ fn button(
 /// the pointer is. On a later turn, as the capture may go while the window
 /// draws (a popup hides).
 fn capture_lost(hwnd: HWND, window: HWND) {
-    let buttons: Vec<MouseButton> = HELD.with_borrow_mut(|held| {
+    let Ok(buttons) = HELD.try_with(|held| {
+        let mut held = held.borrow_mut();
         let mut buttons = Vec::new();
         held.retain(|&(popup, button)| {
             let lost = popup == hwnd.0 as isize;
@@ -476,7 +482,10 @@ fn capture_lost(hwnd: HWND, window: HWND) {
             !lost
         });
         buttons
-    });
+    }) else {
+        // A dying input window can release capture during the same teardown.
+        return;
+    };
     if buttons.is_empty() {
         return;
     }

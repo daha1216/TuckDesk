@@ -15,6 +15,9 @@ The following local changes are scoped to the TuckDesk build.
   Existing family lookup, custom fonts, fallback and later refresh remain
   available. A system font installed during this interval may need a later
   lookup or restart.
+* `src/fast/popup_host/panel.rs` tolerates a dropped thread-local mouse button
+  list when a pooled popup releases capture or receives `WM_NCDESTROY` during
+  shutdown. Normal popup input and release handling stay unchanged.
 
 No Cargo registry files are edited. Retire each patch when the pinned upstream
 backend supports the corresponding behavior.
