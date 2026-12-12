@@ -1,6 +1,12 @@
 //! Drawer and station management, creation and per-window layout controls.
 
+mod all;
+
 use std::path::PathBuf;
+
+use crate::controller::DrawerEdit;
+use crate::controller::apply_drawer_item_scale;
+use all::{ALL_KEY, DrawerSelection};
 
 use gpui_kit::component::IndexPath;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -49,12 +55,6 @@ manage_fns! {
             o.compact_list_item_scale * OrganizerContentScale::normalize(o.compact_list_content_scale)
         } else { o.item_scale * OrganizerContentScale::normalize(o.icon_content_scale) };
         clamp_sc(raw)
-    }
-    pub(crate) fn apply_manage_item_scale(o: &mut OrgDef, raw: f64) -> f64 {
-        let sc = clamp_sc(raw);
-        if is_cl_scale(o) { (o.compact_list_item_scale, o.compact_list_content_scale) = (sc, 1.0); }
-        else { (o.item_scale, o.icon_content_scale) = (sc, 1.0); }
-        sc
     }
     fn org_dev(o: &OrgDef) -> &str { o.position.as_ref().map(|p| p.monitor_device.as_str()).unwrap_or_default() }
     fn read_sl(o: &OrgDef, i: usize) -> f32 {
@@ -132,7 +132,7 @@ struct FormCtx<'a>(
 pub(crate) struct ManagePage {
     controller: Ctrl,
     category: Tt,
-    selected_id: Option<Uuid>,
+    selection: DrawerSelection,
     pending_create: Option<Uuid>,
     creating: bool,
     draft: OrgDef,
@@ -191,7 +191,7 @@ impl ManagePage {
                         if t.creating {
                             t.draft.name = text;
                             cx.notify();
-                        } else if let Some(id) = t.selected_id {
+                        } else if let Some(id) = t.selection.id() {
                             let orig = t
                                 .controller
                                 .read(cx)
@@ -212,8 +212,10 @@ impl ManagePage {
                 }
             }),
             sub_select(&pm_sel, w, cx, |t, _, &m, w, cx| t.on_pm_change(m, w, cx)),
-            sub_select(&exp_sel, w, cx, |t, _, &m, _, cx| {
-                if !t.loading_form {
+            sub_select(&exp_sel, w, cx, |t, _, &m, w, cx| {
+                if !t.loading_form && t.editing_all() {
+                    t.apply_all(DrawerEdit::Expansion(m), w, cx);
+                } else if !t.loading_form {
                     t.mutate_active(cx, |o| o.expansion_mode = m);
                 }
             }),
@@ -224,20 +226,26 @@ impl ManagePage {
         ];
         for (i, sl) in sliders.iter().enumerate() {
             subs.push(
-                cx.subscribe_in(sl, w, move |t, _, ev: &SliderEvent, _, cx| {
-                    if !t.loading_form {
+                cx.subscribe_in(sl, w, move |t, _, ev: &SliderEvent, w, cx| {
+                    if !t.loading_form && t.editing_all() {
+                        t.apply_all_slider(i, slider_event_f64(ev), w, cx);
+                    } else if !t.loading_form {
                         t.apply_slider(i, slider_event_f64(ev), cx);
                     }
                 }),
             );
         }
         subs.push(cx.subscribe_in(&ctrl, w, |page, _, ev, w, cx| {
+            if page.editing_all() && matches!(ev, crate::controller::AppEvent::StateChanged) {
+                page.load_all(w, cx);
+                cx.notify();
+            }
             if let crate::controller::AppEvent::CreationFinished { request, result } = ev
                 && page.pending_create == Some(*request)
             {
                 page.pending_create = None;
                 if let Ok(id) = result {
-                    (page.creating, page.selected_id) = (false, Some(*id));
+                    (page.creating, page.selection) = (false, DrawerSelection::One(*id));
                     page.load_form(w, cx);
                 }
                 cx.notify();
@@ -247,7 +255,7 @@ impl ManagePage {
             pending_create: None,
             controller: ctrl,
             category: cat,
-            selected_id,
+            selection: DrawerSelection::single(selected_id),
             creating: false,
             draft,
             draft_dir: None,
@@ -268,11 +276,11 @@ impl ManagePage {
 
     manage_fns! {
         fn active_org(&self, cx: &Context<Self>) -> Option<OrgDef> {
-            if self.creating { Some(self.draft.clone()) } else { self.selected_id.and_then(|id| self.controller.read(cx).organizer(id).cloned()) }
+            if self.creating { Some(self.draft.clone()) } else { self.selection.id().and_then(|id| self.controller.read(cx).organizer(id).cloned()) }
         }
         fn mutate_active(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut OrgDef)) {
             if self.creating { f(&mut self.draft);
-                } else if let Some(id) = self.selected_id { self.controller.update(cx, |c, cx| { let _ = c.update_organizer(id, f, cx); }); }
+                } else if let Some(id) = self.selection.id() { self.controller.update(cx, |c, cx| { let _ = c.update_organizer(id, f, cx); }); }
             cx.notify();
         }
         fn on_pm_change(&mut self, m: Pm, w: &mut Window, cx: &mut Context<Self>) {
@@ -281,10 +289,14 @@ impl ManagePage {
             let cr = self.creating;
             self.mutate_active(cx, |o| if cr || Kinds::can_change(o.placement_mode, m) { o.placement_mode = m;
                 o.compact_scale = Gs::normalize_compact_scale(m, o.compact_scale); });
-            if let Some(o) = self.active_org(cx) { sync_slider_value(&self.sliders[2], o.compact_scale as f32, 0.004, w, cx); }
+            if let Some(o) = self.active_org(cx) {
+                let value = self.controller.read(cx).settings().resolve_compact_scale(o.placement_mode, o.compact_scale);
+                sync_slider_value(&self.sliders[2], value as f32, 0.004, w, cx);
+            }
         }
         fn on_cm_change(&mut self, m: Cm, w: &mut Window, cx: &mut Context<Self>) {
             if self.loading_form { return; }
+            if self.editing_all() { self.apply_all(DrawerEdit::View(m), w, cx); return; }
             self.mutate_active(cx, |o| o.expanded_content_mode = m);
             if !self.creating && let Some(o) = self.active_org(cx) {
                 self.loading_form = true;
@@ -294,7 +306,7 @@ impl ManagePage {
         fn on_disp_change(&mut self, dev: String, w: &mut Window, cx: &mut Context<Self>) {
             if self.loading_form { return; }
             if !self.creating {
-                let Some(id) = self.selected_id else { return };
+                let Some(id) = self.selection.id() else { return };
                 let c = self.controller.read(cx);
                 let org = c.organizer(id);
                 let (edge, prev) = (org.map_or(Edge::Right, |o| o.dock_edge), org.map(org_dev).unwrap_or_default().to_string());
@@ -315,7 +327,7 @@ impl ManagePage {
                 1 => o.layout.columns = clamp_dim(r.round() as i32, st, false),
                 2 => o.compact_scale = Gs::normalize_compact_scale(o.placement_mode, r),
                 3 => o.canvas_scale = if r.is_finite() { (r.clamp(0.1, 1.2) * 100.0).round() / 100.0 } else { 1.0 },
-                _ => { let sc = apply_manage_item_scale(o, r); if cr { (o.item_scale, o.compact_list_item_scale) = (sc, sc); } }
+                _ => { let sc = apply_drawer_item_scale(o, r); if cr { (o.item_scale, o.compact_list_item_scale) = (sc, sc); } }
             });
         }
         fn apply_preset(&mut self, raw: f64, w: &mut Window, cx: &mut Context<Self>) {
@@ -323,7 +335,8 @@ impl ManagePage {
             let (idx, val, eps) = (4, clamp_sc(raw), 0.001);
             sync_slider_value(&self.sliders[idx], val as f32, eps, w, cx);
             self.loading_form = false;
-            self.apply_slider(idx, val, cx);
+            if self.editing_all() { self.apply_all_slider(idx, val, w, cx); }
+            else { self.apply_slider(idx, val, cx); }
         }
         fn select_edge(&mut self, edge: Edge, cx: &mut Context<Self>) {
             let Some(o) = self.active_org(cx) else { return };
@@ -353,7 +366,8 @@ impl ManagePage {
         fn ensure_valid(&mut self, cx: &Context<Self>) {
             let ids: Vec<_> = self.controller.read(cx).active_organizers()
                 .filter(|o| Kinds::theme_for(o.placement_mode) == self.category).map(|o| o.id).collect();
-            if self.selected_id.is_none_or(|id| !ids.contains(&id)) { self.selected_id = ids.first().copied(); }
+            if self.editing_all() && !ids.is_empty() { return; }
+            if self.selection.id().is_none_or(|id| !ids.contains(&id)) { self.selection = DrawerSelection::single(ids.first().copied()); }
         }
         fn reload_selection(&mut self, w: &mut Window, cx: &mut Context<Self>) { self.ensure_valid(cx); self.load_form(w, cx); cx.notify(); }
         fn quick_create(&mut self,w:&mut Window,cx:&mut Context<Self>){
@@ -373,6 +387,7 @@ impl ManagePage {
             self.load_form(w, cx); cx.notify();
         }
         fn load_form(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+            if self.editing_all() { self.load_all(w, cx); return; }
             let Some(o) = self.active_org(cx) else { return };
             let gs = self.controller.read(cx).settings().clone();
             self.loading_form = true;
@@ -460,7 +475,7 @@ impl ManagePage {
                             ..WidgetPosition::default()
                         });
                     }
-                    apply_manage_item_scale(o, sc);
+                    apply_drawer_item_scale(o, sc);
                 },
                 cx,
             )
@@ -554,8 +569,8 @@ impl ManagePage {
         &self,
         p: PageCtx<'_>,
         ttl: String,
-        val: f64,
-        prev: Div,
+        range: (f64, f64),
+        prev: Option<Div>,
         cx: &mut Context<Self>,
     ) -> Div {
         let (t, (hbg, abg, acc)) = (
@@ -563,11 +578,13 @@ impl ManagePage {
             (p.t.control_bg_hover, p.t.control_bg_active, p.t.accent),
         );
         let (sl_i, def, eps, pref, rid, rlbl, vals) = SCALE_META;
+        let (val, upper) = range;
+        let mixed = (upper - val).abs() > eps;
         let mut chips = row(6.0)
             .flex_wrap()
             .child(txt(11.5, t.ink_muted, p.tr("快捷档位", "Presets", "プリセット")).mr(px(2.0)));
         for v in vals {
-            let active = (val - v).abs() <= eps;
+            let active = !mixed && (val - v).abs() <= eps;
             let lbl = pct(v);
             let bd = pick(
                 active,
@@ -587,8 +604,8 @@ impl ManagePage {
                 .active(move |s| if active { s } else { s.bg(abg) });
             chips = chips.child(ch.click(cx, move |t, w, cx| t.apply_preset(v, w, cx)));
         }
-        let is_def = (val - def).abs() <= eps;
-        if !is_def {
+        let is_def = !mixed && (val - def).abs() <= eps;
+        if !is_def && !mixed {
             let rst = txt_m(11.5, t.ink_secondary, rlbl)
                 .id(rid)
                 .cursor_pointer()
@@ -600,7 +617,11 @@ impl ManagePage {
                     .click(cx, move |t, w, cx| t.apply_preset(def, w, cx)),
             );
         }
-        let ro = pct(val);
+        let ro = if mixed {
+            format!("{}–{}", pct(val), pct(upper))
+        } else {
+            pct(val)
+        };
         let left = row(8.0).ch2(
             txt_m(13.0, t.ink_primary, ttl.clone()),
             status_pill(t, pick(is_def, Spv::Neutral, Spv::Accent), ro),
@@ -611,7 +632,7 @@ impl ManagePage {
                 .w_(176.0)
                 .child(Slider::new(&self.sliders[sl_i]).accessibility_label(ttl)),
         );
-        col(10.0).py(px(6.0)).ch2(top, chips).child(prev)
+        col(10.0).py(px(6.0)).ch2(top, chips).opt_child(prev)
     }
 
     fn render_item_scale(
@@ -689,8 +710,8 @@ impl ManagePage {
         self.render_scale_block(
             p,
             p.s("ItemScaleLabel"),
-            sc,
-            prev.ch2(left, div().min_w(px(120.0)).center_flex().child(visual)),
+            (sc, sc),
+            Some(prev.ch2(left, div().min_w(px(120.0)).center_flex().child(visual))),
             cx,
         )
     }
@@ -831,11 +852,14 @@ impl ManagePage {
             .relative()
             .p_(6.0)
             .child(measure_container_on_prepaint(self.list_pill.rects()));
-        if active_idx.is_some() {
+        if active_idx.is_some() || self.editing_all() {
             list = list.child(
                 self.list_pill
                     .render_underlay(9.0, t.active_pill, Some(t.accent)),
             );
+        }
+        if self.category == Tt::Organizer && !items.is_empty() {
+            list = list.child(self.all_entry(p, cx));
         }
         for (idx, org) in items.iter().enumerate() {
             let sel = active_idx == Some(idx);
@@ -898,28 +922,7 @@ impl ManagePage {
                 .py(px(8.0))
                 .r(9.0);
             let it = it.hover_press(sel, hbg, abg).click(cx, move |t, w, cx| {
-                if !t.creating
-                    && let Some(prev_id) = t.selected_id
-                    && prev_id != oid
-                {
-                    let trm = t.name_input.read(cx).value().trim().to_string();
-                    let orig = t
-                        .controller
-                        .read(cx)
-                        .organizer(prev_id)
-                        .map(|o| o.name.clone())
-                        .unwrap_or_default();
-                    if !trm.is_empty() && trm != orig {
-                        t.controller.update(cx, |c, cx| {
-                            let _ = c.update_organizer(prev_id, |o| o.name = trm, cx);
-                        });
-                    }
-                }
-                let anim = motion::should_animate_cx(t.controller.read(cx), cx);
-                (t.creating, t.selected_id) = (false, Some(oid));
-                t.list_pill.sync_target(idx, anim, w.scale_factor());
-                t.load_form(w, cx);
-                cx.notify();
+                t.select_drawer(DrawerSelection::One(oid), w, cx);
             });
             list = list.child(
                 it.ch2(
@@ -1056,7 +1059,7 @@ impl ManagePage {
                 .is_some()
                 {
                     let _ = pg.update(cx, |m, cx| {
-                        m.selected_id = None;
+                        m.selection = DrawerSelection::Empty;
                         m.reload_selection(w, cx);
                     });
                 }
@@ -1130,12 +1133,18 @@ impl Render for ManagePage {
             .collect();
         let active_idx = (!self.creating)
             .then(|| {
-                self.selected_id
+                self.selection
+                    .id()
                     .and_then(|id| items.iter().position(|o| o.id == id))
             })
             .flatten();
         let sc = w.scale_factor();
-        match active_idx {
+        let editing_all = self.editing_all() && !items.is_empty();
+        match if editing_all {
+            Some(ALL_KEY)
+        } else {
+            active_idx
+        } {
             Some(i) => self.list_pill.sync_target(i, animate, sc),
             None => self.list_pill.snap_to_current(),
         }
@@ -1196,6 +1205,8 @@ impl Render for ManagePage {
                 "manage-create-detail-scroll",
                 col(16.0).ch2(self.render_form(p, &fd, cx), foot),
             )
+        } else if editing_all {
+            self.all_form(p, &items, &gs, cx)
         } else if let Some(sel) = active_idx.and_then(|i| items.get(i)).cloned() {
             let (oid, c) = (sel.id, self.controller.read(cx));
             let snap = c.folder_snapshot(oid).cloned();
@@ -1250,6 +1261,15 @@ impl Render for ManagePage {
                 .p_(32.0)
                 .ch2(tile, copy)
                 .child(cta))
+        };
+        let sub = if editing_all {
+            p.tr(
+                "只统一你调整的项目，行列数仅对图标模式生效。",
+                "Only changed settings apply to all. Grid size affects icon view only.",
+                "変更した項目だけを反映します。行と列の設定はアイコン表示のみ対象です。",
+            )
+        } else {
+            sub
         };
         let split = div()
             .grow_y()
@@ -1306,7 +1326,7 @@ mod tests {
             };
             let eff0 = effective_manage_item_scale(&org);
             prop_assert!(eff0.is_finite() && (SCALE_MIN..=SCALE_MAX).contains(&eff0));
-            let applied = apply_manage_item_scale(&mut org, target);
+            let applied = apply_drawer_item_scale(&mut org, target);
             prop_assert!(applied.is_finite() && (SCALE_MIN..=SCALE_MAX).contains(&applied));
             prop_assert!((effective_manage_item_scale(&org) - applied).abs() < 1e-9);
             if is_cl_scale(&org) {
@@ -1319,7 +1339,7 @@ mod tests {
                 o.compact_list_item_scale.to_bits(), o.compact_list_content_scale.to_bits(),
             ];
             let snap = bits(&org);
-            prop_assert_eq!(apply_manage_item_scale(&mut org, target), applied);
+            prop_assert_eq!(apply_drawer_item_scale(&mut org, target), applied);
             prop_assert_eq!(bits(&org), snap);
         }
     }

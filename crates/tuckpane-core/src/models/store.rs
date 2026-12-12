@@ -609,7 +609,8 @@ impl StateStore {
             o.layout.rows = o.layout.rows.clamp(r0, r1);
             o.layout.columns = o.layout.columns.clamp(c0, c1);
         }
-        o.compact_scale = gs.resolve_compact_scale(o.placement_mode, o.compact_scale);
+        // Uniform sizing is a display override. Keep the drawer's own size for when it is unlocked.
+        o.compact_scale = GS::normalize_compact_scale(o.placement_mode, o.compact_scale);
         o.icon_content_scale = OrganizerContentScale::normalize(o.icon_content_scale);
         o.compact_list_content_scale =
             OrganizerContentScale::normalize(o.compact_list_content_scale);

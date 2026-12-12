@@ -4,6 +4,7 @@
 
 pub mod appearance;
 mod backup;
+mod batch;
 mod collection;
 mod creation;
 mod folders;
@@ -13,6 +14,7 @@ mod persistence;
 mod station;
 mod tabs;
 
+pub(crate) use batch::{DrawerEdit, apply_drawer_item_scale};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};

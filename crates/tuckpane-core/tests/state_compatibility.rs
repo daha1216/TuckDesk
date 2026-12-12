@@ -319,6 +319,52 @@ fn first_launch_material_defaults_and_independent_target_colors_survive_restarts
 }
 
 #[test]
+fn uniform_compact_sizes_preserve_each_drawers_scale_across_restarts() {
+    use tuckpane_core::models::OrganizerDefinition;
+    let fixture = Fixture::new();
+    let store = &fixture.1;
+    let drawer = |placement_mode, compact_scale| OrganizerDefinition {
+        placement_mode,
+        compact_scale,
+        ..Default::default()
+    };
+    let mut state = AppStateV2 {
+        organizers: vec![
+            drawer(Mode::Floating, 1.25),
+            drawer(Mode::Floating, 2.5),
+            drawer(Mode::Positioned, 1.75),
+        ],
+        ..Default::default()
+    };
+    let displayed = |s: &AppStateV2| {
+        s.organizers
+            .iter()
+            .map(|o| {
+                s.global_settings
+                    .resolve_compact_scale(o.placement_mode, o.compact_scale)
+            })
+            .collect::<Vec<_>>()
+    };
+    let g = &mut state.global_settings;
+    g.use_uniform_floating_compact_scale = true;
+    g.uniform_floating_compact_scale = 2.0;
+    g.use_uniform_positioned_compact_scale = true;
+    g.uniform_positioned_compact_scale = 1.5;
+    store.save(&state).unwrap();
+    let mut locked = store.load().unwrap();
+    assert_eq!(displayed(&locked), [2.0, 2.0, 1.5]);
+
+    locked.global_settings.use_uniform_floating_compact_scale = false;
+    store.save(&locked).unwrap();
+    let mut restored = store.load().unwrap();
+    assert_eq!(displayed(&restored), [1.25, 2.5, 1.5]);
+    restored
+        .global_settings
+        .use_uniform_positioned_compact_scale = false;
+    assert_eq!(displayed(&restored), [1.25, 2.5, 1.75]);
+}
+
+#[test]
 fn activating_another_tab_keeps_the_layout_anchor_across_restart() {
     let fixture = Fixture::new();
     let store = &fixture.1;
