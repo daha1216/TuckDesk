@@ -1184,17 +1184,12 @@ pub(crate) fn resolve_compact_tile_border(t: &Tk, s: &Surf, sel: bool, bl: f32) 
     if sel {
         return t.accent;
     }
-    if bl <= 0.001 {
+    if bl <= 0.001 || (s.is_dark_surface && s.border.a == 0.0) {
         return s.border;
     }
-    if s.is_dark_surface && s.mode == TBM::Solid {
-        if s.border.a <= 0.001 {
-            w_a(0.08 * bl)
-        } else {
-            w_a((s.border.a + 0.06 * bl).min(0.18))
-        }
-    } else if s.is_dark_surface {
-        w_a((s.border.a + 0.08 * bl).min(0.18))
+    if s.is_dark_surface {
+        let lift = pick(s.mode == TBM::Solid, 0.06, 0.08);
+        w_a((s.border.a + lift * bl).min(0.18))
     } else {
         sl_a((s.border.a + 0.06 * bl).clamp(0.10, 0.18))
     }
@@ -1349,7 +1344,20 @@ mod tests {
         };
         let sf = resolve_organizer_surface(tv, false, false);
         assert!(resolve_compact_tile_border(&lt_tok, &sf, false, 0.0).a == 0.0);
-        assert!(resolve_compact_tile_border(&lt_tok, &sf, false, 1.0).a <= 0.10);
+        for material in [
+            tv,
+            tuckpane_core::models::ThemeValues::new_glass(0xFF2F_2D2D, 0.97, 2.0),
+        ] {
+            let surface = resolve_organizer_surface(material, false, false);
+            assert_eq!(
+                resolve_compact_tile_border(&lt_tok, &surface, false, 1.0).a,
+                0.0
+            );
+            assert_eq!(
+                resolve_compact_tile_border(&lt_tok, &surface, true, 1.0),
+                lt_tok.accent
+            );
+        }
         assert!((resolve_compact_tile_bg(&sf, false, 0.0).a - 1.0).abs() < 1e-4);
         assert!((resolve_compact_tile_bg(&sf, false, 1.0).a - 1.0).abs() < 1e-4);
         let mk = |p: &str| WI {

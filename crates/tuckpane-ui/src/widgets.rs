@@ -155,6 +155,45 @@ impl MeasuredRectSlot {
     }
 }
 
+/// The blurred wallpaper is opaque. Paint the tint as the rounded base and
+/// let only the remaining fraction of the wallpaper through. Painting a rounded
+/// tint *inside* the wallpaper clip would square its coverage at the corners.
+pub(crate) fn glass_panel_frame(
+    sf: &ResolvedSurfaceColors,
+    radius: f32,
+    content: impl IntoElement,
+    backdrop: impl FnOnce() -> Option<Div>,
+) -> Div {
+    let radius = radius.max(0.0);
+    let tint = sf.background;
+    let frame = div()
+        .relative()
+        .size_full()
+        .overflow_hidden()
+        .r(radius)
+        .bd(sf.border)
+        .when_some(sf.edge_glow, |d, g| {
+            d.shadow(box_shadow(g, 0.0, 14.0, true))
+        })
+        .child(content);
+    if sf.mode == ThemeBackgroundMode::Glass
+        && sf.blur_strength > 0.01
+        && tint.a < 1.0
+        && let Some(photo) = backdrop()
+    {
+        div()
+            .relative()
+            .size_full()
+            .overflow_hidden()
+            .r(radius)
+            .when(tint.a > 0.0, |d| d.bg(tint.alpha(1.0)))
+            .child(photo.opacity(1.0 - tint.a))
+            .child(frame)
+    } else {
+        frame.bg(tint)
+    }
+}
+
 macro_rules! widget_fns {
     ($($item:item)*) => { $($item)* };
 }
@@ -207,18 +246,12 @@ widget_fns! {
         let photo = img(Arc::clone(&bd.image)).wh(p.width_dip, p.height_dip).object_fit(ObjectFit::Fill);
         div().absolute().left(px(p.offset_x_dip)).top(px(p.offset_y_dip)).wh(p.width_dip, p.height_dip).child(photo)
     }
-    pub fn glass_panel_frame(sf: &ResolvedSurfaceColors, radius_px: f32, content: impl IntoElement) -> Div {
-        div().relative().overflow_hidden().r(radius_px.max(0.0)).fill_bdr(sf.background, sf.border)
-            .when_some(sf.edge_glow, |d, g| d.shadow(box_shadow(g, 0.0, 14.0, true))).child(content)
-    }
     #[allow(clippy::too_many_arguments)]
     pub fn glass_surface_card(sf: &ResolvedSurfaceColors, radius_px: f32, bd: Option<&CachedMonitorBackdrop>,
         win: Option<PhysicalRect>, scale: f32, cx: f32, cy: f32, content: impl IntoElement) -> Div {
-        let r = radius_px.max(0.0);
-        let frame = glass_panel_frame(sf, r, content).size_full();
-        if sf.mode == ThemeBackgroundMode::Glass && sf.blur_strength > 0.01 && let (Some(bd), Some(wr)) = (bd, win) {
-            div().relative().size_full().overflow_hidden().r(r).ch2(render_monitor_backdrop_layer(bd, wr, scale, cx, cy), frame)
-        } else { frame }
+        glass_panel_frame(sf, radius_px, content, || {
+            Some(render_monitor_backdrop_layer(bd?, win?, scale, cx, cy))
+        })
     }
     pub fn fallback_kind_icon(kind: WidgetItemKind, color: Hsla, size_px: f32) -> AnyElement {
         let name = match kind {

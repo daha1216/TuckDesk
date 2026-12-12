@@ -211,9 +211,9 @@ fn render_tile_body(sc: &SurfaceContext, p: &CompactProps, f: &TileFrame) -> Div
             let body = body.bottom_0().bdr(r, back, bdr);
             let pv = render_preview(t, s, &p.slots, ps, f.parallax);
             let prev = div().box_at((w - ps) * 0.5, eh * 0.55 - bl * 1.5, ps, ps);
-            let gf = glass_panel_frame(&psurf, r * 0.72, div().size_full());
+            let gf = glass_panel_frame(&psurf, r * 0.72, div().size_full(), || None);
             let front = div().absolute().left_0().right_0().bottom_0();
-            let front = front.h(px(h * 0.56)).child(gf.size_full());
+            let front = front.h(px(h * 0.56)).child(gf);
             let sc_a = b_a(pick(dk, 0.34, 0.20));
             let sh = shadow1(sc_a, 0.0, 3.0 + 2.0 * bl, 14.0 + 4.0 * bl);
             let out = div().relative().sz(w, h).shadow(sh).child(tab);

@@ -7225,7 +7225,7 @@ dependencies = [
 
 [[package]]
 name = "tuckpane-app"
-version = "0.2.0-preview.4"
+version = "0.2.0-preview.5"
 dependencies = [
  "async-channel",
  "chrono",
@@ -7245,7 +7245,7 @@ dependencies = [
 
 [[package]]
 name = "tuckpane-core"
-version = "0.2.0-preview.4"
+version = "0.2.0-preview.5"
 dependencies = [
  "chrono",
  "dirs 6.0.0",
@@ -7263,7 +7263,7 @@ dependencies = [
 
 [[package]]
 name = "tuckpane-ui"
-version = "0.2.0-preview.4"
+version = "0.2.0-preview.5"
 dependencies = [
  "async-channel",
  "chrono",
@@ -7285,7 +7285,7 @@ dependencies = [
 
 [[package]]
 name = "tuckpane-win32"
-version = "0.2.0-preview.4"
+version = "0.2.0-preview.5"
 dependencies = [
  "async-channel",
  "chrono",

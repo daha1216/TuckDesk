@@ -73,7 +73,6 @@ pub(super) fn render(p: PageCtx<'_>, target: Tt, values: ThemeValues, gs: &Gs) -
     let radius = gs.material_radii
         [crate::theme::material_radius_index(target, values.solid_color_mode)]
         as f32;
-    let glass = sf.mode == BgMode::Glass;
     let photo = |level| {
         img(landscape(level))
             .wh(W, H)
@@ -81,18 +80,15 @@ pub(super) fn render(p: PageCtx<'_>, target: Tt, values: ThemeValues, gs: &Gs) -
             .object_fit(ObjectFit::Fill)
     };
     let plate = |x: f32, y: f32, width: f32, height: f32, r: f32, content: Div| {
-        let frame = glass_panel_frame(&sf, r, content).size_full();
+        let frame = glass_panel_frame(&sf, r, content, || {
+            let slice = div().absolute().left(px(-x)).top(px(-y)).wh(W, H);
+            Some(slice.child(photo(values.blur_strength as f32 * 24.)))
+        });
         div()
             .absolute()
             .left(px(x))
             .top(px(y))
             .wh(width, height)
-            .overflow_hidden()
-            .r(r)
-            .when(glass && values.blur_strength > 0., |d| {
-                let slice = div().absolute().left(px(-x)).top(px(-y)).wh(W, H);
-                d.child(slice.child(photo(values.blur_strength as f32 * 24.)))
-            })
             .child(frame)
     };
     let art = |i, sz| {
