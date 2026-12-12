@@ -1,0 +1,80 @@
+[workspace]
+resolver = "3"
+exclude = ["vendor/gpui-fast-windows"]
+members = [
+    "crates/tuckpane-core",
+    "crates/tuckpane-win32",
+    "crates/tuckpane-ui",
+    "crates/tuckpane-app",
+]
+
+[workspace.package]
+version = "0.2.0-preview.4"
+edition = "2024"
+publish = false
+
+[workspace.dependencies]
+# Internal workspace crates
+tuckpane-core = { path = "crates/tuckpane-core" }
+tuckpane-win32 = { path = "crates/tuckpane-win32" }
+tuckpane-ui = { path = "crates/tuckpane-ui" }
+
+# GPUI Kit (GPUI Fast backend exclusively — avoids compiling upstream gpui-pre)
+gpui-kit = { version = "0.13.0", default-features = false, features = ["gpui-fast", "component", "assets"] }
+
+# Windows native & system integration
+windows = "0.62"
+windows-core = "0.62"
+raw-window-handle = "0.6"
+tray-icon = "0.28"
+global-hotkey = "0.11"
+embed-resource = "3"
+
+# Core serialization, logging, math & concurrency
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+sha2 = "0.10"
+hex = "0.4"
+unicode-normalization = "0.1"
+unicode-segmentation = "1.13"
+unicode-width = "0.2"
+dirs = "6"
+crossbeam-channel = "0.5"
+async-channel = "2"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "webp"] }
+
+# Property-based & state-machine testing (dev-dependencies only)
+proptest = "1.12"
+proptest-state-machine = "0.9"
+
+# Optimize heavy GUI/rendering/layout dependencies even in dev builds
+[profile.dev.package]
+gpui-fast = { opt-level = 3 }
+gpui-fast-platform = { opt-level = 3 }
+gpui-component = { opt-level = 3 }
+taffy = { opt-level = 3 }
+resvg = { opt-level = 3 }
+harfrust = { opt-level = 3 }
+ttf-parser = { opt-level = 3 }
+smol = { opt-level = 3 }
+
+# Fast incremental inner-loop profile for quick local checks/iterations
+[profile.quick]
+inherits = "dev"
+incremental = true
+debug = "line-tables-only"
+
+# Production release profile: thin LTO, single codegen unit, stripped debug symbols
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+
+# GPUI 0.1.22 revokes OLE twice on deferred close. See vendor/gpui-fast-windows/TUCKDESK.md.
+[patch.crates-io]
+gpui-fast-windows = { path = "vendor/gpui-fast-windows" }

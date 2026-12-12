@@ -1,0 +1,27 @@
+1 ICON "assets/TuckDesk.ico"
+1 24 "app.manifest"
+
+1 VERSIONINFO
+FILEVERSION 0,2,0,4
+PRODUCTVERSION 0,2,0,4
+FILEOS 0x40004
+FILETYPE 0x1
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "CompanyName", "TuckDesk"
+            VALUE "FileDescription", "TuckDesk"
+            VALUE "InternalName", "TuckDesk"
+            VALUE "OriginalFilename", "TuckDesk.exe"
+            VALUE "FileVersion", "0.2.0-preview.4"
+            VALUE "ProductName", "TuckDesk"
+            VALUE "ProductVersion", "0.2.0-preview.4"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END
