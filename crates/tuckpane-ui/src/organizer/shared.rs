@@ -29,7 +29,7 @@ use uuid::Uuid;
 
 use crate::controller::{AppController, CachedMonitorBackdrop, DocPreviewMeta, FileQuickMeta};
 use crate::motion::{
-    LiquidSpring1D, LiquidSpring2D, QUICK_UI_SPRING, SETTLE_SPRING, SpringParams, brighten_opacity,
+    LiquidSpring1D, LiquidSpring2D, QUICK_UI_SPRING, SpringParams, brighten_opacity,
     linear_exit_opacity, within_dpi_deadband, within_dpi_deadband_2d,
 };
 use crate::organizer::OrganizerWindowView as V;
@@ -997,9 +997,7 @@ pub(crate) fn compact_tile_corner_radius_dip(sz: f32, style: CVS, radius: f32) -
 
 #[derive(Debug, Clone)]
 pub struct CompactMotionState {
-    pub wobble: LiquidSpring2D,
     pub press: LiquidSpring1D,
-    pub parallax: LiquidSpring2D,
     pub badge_pop: LiquidSpring1D,
     pub hover_bloom: LiquidSpring1D,
 }
@@ -1007,9 +1005,7 @@ pub struct CompactMotionState {
 impl Default for CompactMotionState {
     fn default() -> Self {
         Self {
-            wobble: LiquidSpring2D::new(1., 1., SpringParams::new(31., 0.79)),
             press: LiquidSpring1D::new(0.0, SpringParams::new(42., 0.84)),
-            parallax: LiquidSpring2D::new(0.0, 0.0, SETTLE_SPRING),
             badge_pop: LiquidSpring1D::new(0.0, SpringParams::new(22.0, 0.62)),
             hover_bloom: LiquidSpring1D::new(0.0, QUICK_UI_SPRING),
         }
@@ -1017,37 +1013,14 @@ impl Default for CompactMotionState {
 }
 
 impl CompactMotionState {
-    pub fn set_hovered(&mut self, hov: bool, style: CVS, red: bool) {
-        let s = pick(
-            !hov || red,
-            1.0,
-            pick(style == CVS::GlassTile, 1.022, 1.015),
-        );
+    pub fn set_hovered(&mut self, hov: bool, red: bool) {
         set_sp(&mut self.hover_bloom, pick(hov, 1.0, 0.0), None, red);
         if red {
-            self.wobble.snap(s, s);
-            self.parallax.snap(0.0, 0.0);
             self.press.snap(0.0);
-        } else {
-            self.wobble.set_target(s, s);
-            if !hov {
-                self.parallax.set_target(0.0, 0.0);
-            }
         }
     }
     pub fn set_pressed(&mut self, pressed: bool, red: bool) {
         set_sp(&mut self.press, pick(pressed && !red, 1.0, 0.0), None, red);
-    }
-    pub fn set_pointer_parallax_norm(&mut self, nx: f32, ny: f32, sf: f32, red: bool) {
-        if red {
-            self.parallax.snap(0.0, 0.0);
-            return;
-        }
-        let tx = ((nx.clamp(0.0, 1.0) - 0.5) * 4.0).clamp(-2.0, 2.0);
-        let ty = ((ny.clamp(0.0, 1.0) - 0.5) * 4.0).clamp(-2.0, 2.0);
-        if !within_dpi_deadband_2d(self.parallax.target(), (tx, ty), sf) {
-            self.parallax.set_target(tx, ty);
-        }
     }
     pub fn sync_selected_badge(&mut self, sel: bool, red: bool) {
         let t = pick(sel, 1.0, 0.0);
@@ -1056,27 +1029,15 @@ impl CompactMotionState {
         }
     }
     pub fn is_settled(&self) -> bool {
-        self.wobble.is_settled()
-            && self.press.is_settled()
-            && self.parallax.is_settled()
-            && self.badge_pop.is_settled()
-            && self.hover_bloom.is_settled()
+        self.press.is_settled() && self.badge_pop.is_settled() && self.hover_bloom.is_settled()
     }
-    pub fn step(&mut self, dt: f32, sf: f32, red: bool) -> bool {
+    pub fn step(&mut self, dt: f32, red: bool) -> bool {
         if red {
-            self.wobble.snap(1.0, 1.0);
-            self.parallax.snap(0.0, 0.0);
             self.press.snap(0.0);
         }
-        if self.is_settled() {
-            return false;
-        }
-        self.wobble.step(dt);
-        let _ = step_sp2d(&mut self.parallax, dt, sf, 0.05, red);
-        let _ = step_sp(&mut self.press, dt, red)
+        step_sp(&mut self.press, dt, red)
             | step_sp(&mut self.badge_pop, dt, red)
-            | step_sp(&mut self.hover_bloom, dt, red);
-        !self.is_settled()
+            | step_sp(&mut self.hover_bloom, dt, red)
     }
 }
 
@@ -1195,18 +1156,17 @@ pub(crate) fn resolve_compact_tile_border(t: &Tk, s: &Surf, sel: bool, bl: f32) 
     }
 }
 
-pub(crate) fn resolve_compact_tile_bg(s: &Surf, has_acrylic: bool, bl: f32) -> Hsla {
+pub(crate) fn resolve_compact_tile_bg(s: &Surf, bl: f32) -> Hsla {
     let (dk, bl) = (s.is_dark_surface, bl.clamp(0.0, 1.0));
-    if s.mode == TBM::Solid {
-        let lift = pick(dk, w_a(1.0), b_a(1.0));
-        let base = pick(
-            bl > 0.001,
-            mix_premultiplied_srgb(s.background, lift, 0.04 * bl),
-            s.background,
-        );
-        base.alpha(s.background.a)
-    } else if has_acrylic || s.mode == TBM::Glass {
-        s.background.alpha((s.background.a + 0.06 * bl).min(1.0))
+    if matches!(s.mode, TBM::Solid | TBM::Glass) {
+        // Vary tint at constant opacity so hovering cannot switch the backdrop
+        // layer on or off as the material approaches full opacity.
+        let bg = s.background;
+        if bl <= 0.001 {
+            return bg;
+        }
+        let lift = pick(dk, w_a(bg.a), b_a(bg.a));
+        mix_premultiplied_srgb(bg, lift, 0.04 * bl).alpha(bg.a)
     } else if s.background.a < 0.08 {
         let c = pick(dk, (22, 26, 36, 0.78), (248, 250, 252, 0.80));
         rgba_u8(c.0, c.1, c.2, c.3 + bl * 0.08)
@@ -1263,13 +1223,10 @@ mod tests {
     use proptest::prelude::*;
 
     #[test]
-    fn drawer_motion_reduced_keeps_tile_and_pointer_stationary() {
+    fn drawer_motion_reduced_skips_press_and_updates_hover_immediately() {
         let mut tile = CompactMotionState::default();
-        tile.set_hovered(true, CVS::GlassTile, true);
+        tile.set_hovered(true, true);
         tile.set_pressed(true, true);
-        tile.set_pointer_parallax_norm(1.0, 0.0, 2.0, true);
-        assert_eq!(tile.parallax.value(), (0.0, 0.0));
-        assert_eq!(tile.wobble.value(), (1.0, 1.0));
         assert_eq!(tile.press.value(), 0.0);
         assert!(tile.is_settled());
         assert!(tile.hover_bloom.value() > 0.0);
@@ -1294,17 +1251,37 @@ mod tests {
 
         #[test]
         fn prop_compact_motion_converges_to_rest_without_nan(
-            nx in -1.0_f32..2.0, ny in -1.0_f32..2.0,
+            hz in 30u16..=240,
             hov in any::<bool>(), press in any::<bool>(), sel in any::<bool>(),
         ) {
             let mut m = CompactMotionState::default();
-            m.set_hovered(hov, CVS::GlassTile, false);
+            m.set_hovered(hov, false);
             m.set_pressed(press, false);
-            m.set_pointer_parallax_norm(nx, ny, 1.25, false);
             m.sync_selected_badge(sel, false);
-            let settled = (0..400).any(|_| !m.step(1.0 / 60.0, 1.25, false));
+            let settled = (0..400).any(|_| !m.step(1.0 / f32::from(hz), false));
             prop_assert!(settled && m.is_settled());
-            prop_assert!(m.wobble.value().0.is_finite() && m.parallax.value().0.is_finite());
+            prop_assert_eq!(m.hover_bloom.value(), f32::from(hov));
+            prop_assert_eq!(m.press.value(), f32::from(press));
+            prop_assert_eq!(m.badge_pop.value(), f32::from(sel));
+        }
+    }
+
+    #[test]
+    fn compact_glass_hover_keeps_opacity_and_dark_edges_stable() {
+        let tokens = Tk::dark();
+        for opacity in [0.35, 0.97, 1.0] {
+            let material = tuckpane_core::models::ThemeValues::new_glass(0xFF2F_2D2D, opacity, 1.);
+            let surface = resolve_organizer_surface(material, false, false);
+            let rest = resolve_compact_tile_bg(&surface, 0.);
+            for hover in [0.25, 0.5, 0.75, 1.] {
+                let tint = resolve_compact_tile_bg(&surface, hover);
+                assert_eq!(tint.a, rest.a);
+                assert!(tint.l > rest.l);
+                assert_eq!(
+                    resolve_compact_tile_border(&tokens, &surface, false, hover).a,
+                    0.
+                );
+            }
         }
     }
 
@@ -1358,8 +1335,8 @@ mod tests {
                 lt_tok.accent
             );
         }
-        assert!((resolve_compact_tile_bg(&sf, false, 0.0).a - 1.0).abs() < 1e-4);
-        assert!((resolve_compact_tile_bg(&sf, false, 1.0).a - 1.0).abs() < 1e-4);
+        assert!((resolve_compact_tile_bg(&sf, 0.0).a - 1.0).abs() < 1e-4);
+        assert!((resolve_compact_tile_bg(&sf, 1.0).a - 1.0).abs() < 1e-4);
         let mk = |p: &str| WI {
             name: p.into(),
             full_path: format!(r"C:\工作\{p}"),

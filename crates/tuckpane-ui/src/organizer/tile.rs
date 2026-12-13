@@ -2,8 +2,8 @@
 use gpui_kit::assets::IconName as Ic;
 use gpui_kit::{
     AnyElement as El, Div, FontWeight, InteractiveElement as _, IntoElement, MouseButton,
-    MouseDownEvent as MDown, MouseMoveEvent as MMove, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, Window as W, div, px,
+    MouseDownEvent as MDown, ParentElement as _, StatefulInteractiveElement as _, Styled as _,
+    Window as W, div, px,
 };
 use tuckpane_core::models::{
     CompactVisualStyle as CVS, GlobalSettings, OrganizerDefinition as Or, OrganizerTextColor,
@@ -74,7 +74,6 @@ struct TileFrame {
     top: f32,
     size: f32,
     hover: f32,
-    parallax: (f32, f32),
 }
 
 fn preview_cell(t: &Tk, s: &Surf, slot: &PreviewSlot, edge: f32, phase: f32) -> El {
@@ -111,13 +110,8 @@ fn preview_cell(t: &Tk, s: &Surf, slot: &PreviewSlot, edge: f32, phase: f32) -> 
     }
 }
 
-fn render_preview(t: &Tk, s: &Surf, slots: &[PreviewSlot], size: f32, offset: (f32, f32)) -> Div {
-    let mut base = center_box()
-        .relative()
-        .flex_shrink_0()
-        .left(px(offset.0))
-        .top(px(offset.1))
-        .sq(size);
+fn render_preview(t: &Tk, s: &Surf, slots: &[PreviewSlot], size: f32) -> Div {
+    let mut base = center_box().relative().flex_shrink_0().sq(size);
     if slots.is_empty() {
         return base.child(icon_el(
             Ic::FolderOpen,
@@ -165,31 +159,31 @@ fn render_tile_body(sc: &SurfaceContext, p: &CompactProps, f: &TileFrame) -> Div
     match p.style {
         CVS::GlassTile => {
             let r = compact_tile_corner_radius_dip(ms, p.style, sc.radius);
-            let bg = resolve_compact_tile_bg(s, sc.has_acrylic(), bl);
+            let bg = resolve_compact_tile_bg(s, bl);
             let ts = Surf {
                 background: bg,
                 border: bdr,
                 top_specular_rim: s.top_specular_rim,
                 ..*s
             };
-            let pv = render_preview(t, s, &p.slots, ms, f.parallax);
+            let pv = render_preview(t, s, &p.slots, ms);
             let (bd, wr) = (sc.monitor_backdrop.as_ref(), sc.window_rect_phys);
             let inner = center_box().size_full().child(pv);
             let card = glass_surface_card(&ts, r, bd, wr, sc.scale, f.left, f.top, inner);
             let sa = pick(dk, 0.23, 0.17) + bl * 0.06;
-            let sh = shadow1(b_a(sa), 0.0, 3.0 + 2.0 * bl, 10.0 + 3.0 * bl);
+            let sh = shadow1(b_a(sa), 0.0, 3.0, 10.0);
             div().sz(w, h).r(r).shadow(sh).child(card)
         }
         CVS::NativeDesktop => {
             let hbg = pick(bl > 0.01, w_a(0.10 * bl), tr_bg());
             let bg = pick(sel, rgba_u8(56, 152, 255, 0.16), hbg);
-            let pv = render_preview(t, s, &p.slots, ms, f.parallax);
+            let pv = render_preview(t, s, &p.slots, ms);
             let el = center_box().relative().overflow_hidden().sz(w, h);
             el.r((ms * 0.22).clamp(8.0, 20.0)).bg(bg).child(pv)
         }
         CVS::FluentFolder => {
             let (r, ew, eh) = ((ms * 0.20).clamp(8.0, 20.0), w * 0.44, (h * 0.20).max(8.0));
-            let ps = ms * (0.84 + bl * 0.03);
+            let ps = ms * 0.84;
             let back = pick(dk, rgba_u8(46, 56, 74, 0.78), rgba_u8(224, 232, 244, 0.80));
             let pocket = if s.background.a > 0.10 {
                 s.background
@@ -209,8 +203,8 @@ fn render_tile_body(sc: &SurfaceContext, p: &CompactProps, f: &TileFrame) -> Div
             let tab = tab.border_t_1().border_l_1().border_r_1().border_color(bdr);
             let body = div().absolute().top(px(eh * 0.58)).left_0().right_0();
             let body = body.bottom_0().bdr(r, back, bdr);
-            let pv = render_preview(t, s, &p.slots, ps, f.parallax);
-            let prev = div().box_at((w - ps) * 0.5, eh * 0.55 - bl * 1.5, ps, ps);
+            let pv = render_preview(t, s, &p.slots, ps);
+            let prev = div().box_at((w - ps) * 0.5, eh * 0.55, ps, ps);
             let gf = glass_panel_frame(&psurf, r * 0.72, div().size_full(), || None);
             let front = div().absolute().left_0().right_0().bottom_0();
             let front = front.h(px(h * 0.56)).child(gf);
@@ -304,7 +298,7 @@ pub(super) fn flight_foreground(
             div()
                 .box_at(x0, y0, layout.size, layout.size)
                 .opacity(fade)
-                .child(render_preview(t, s, &[], layout.size, (0., 0.))),
+                .child(render_preview(t, s, &[], layout.size)),
         );
     }
     for (i, slot) in slots.iter().enumerate() {
@@ -346,31 +340,20 @@ pub(super) fn render_compact_view(v: &V, org: &Or, w: &mut W, cx: &mut Cx) -> El
     v.upd(cx, |c, cx| {
         c.prefetch_tile(org.id, f64::from(cell), sc.scale, cx)
     });
-    let (motion, drag) = (&v.compact_motion, v.is_win_drag());
-    let red = v.reduce(w, cx);
-    let bloom = motion.hover_bloom.value().clamp(0., 1.);
-    let press = motion.press.value().clamp(0., 1.);
-    let scale = if drag || red {
-        1.0
+    let motion = &v.compact_motion;
+    // Keep the 2×2 grid and its count on the same pixels throughout hover.
+    // Only a deliberate press can change the tile's resting geometry.
+    let press = if v.is_win_drag() || v.reduce(w, cx) {
+        0.
     } else {
-        motion.wobble.value().0.clamp(0.98, 1.05) * (1. - press * 0.043)
+        motion.press.value().clamp(0., 1.)
     };
-    let lift = if drag || red {
-        0.0
-    } else {
-        1.85 * bloom * (1. - press)
-    };
-    let size = layout.size * scale;
+    let size = layout.size * (1. - press * 0.043);
     let frame = TileFrame {
         left: (width - size) * 0.5,
-        top: layout.top + (layout.size - size) * 0.5 - lift,
+        top: layout.top + (layout.size - size) * 0.5,
         size,
-        hover: bloom,
-        parallax: if drag || red {
-            (0., 0.)
-        } else {
-            motion.parallax.value()
-        },
+        hover: motion.hover_bloom.value().clamp(0., 1.),
     };
     let mut tile = div()
         .box_at(frame.left, frame.top, size, size)
@@ -402,12 +385,11 @@ pub(super) fn render_compact_view(v: &V, org: &Or, w: &mut W, cx: &mut Cx) -> El
     }
     let hov = cx.listener(|v, h: &bool, w, cx| v.on_collapsed_hover(false, *h, w, cx));
     let dn = cx.listener(|v, ev: &MDown, w, cx| v.on_compact_mouse_down(ev, w, cx));
-    let mv = cx.listener(|v, ev: &MMove, w, cx| v.on_compact_mouse_move(ev, w, cx));
     let r = host
         .id(("compact-entry", uid(org.id)))
         .cursor_pointer()
         .on_hover(hov);
-    let r = r.on_mouse_down(MouseButton::Left, dn).on_mouse_move(mv);
+    let r = r.on_mouse_down(MouseButton::Left, dn);
     let r = on_lmb_up(r, |v, ev, w, cx| v.on_compact_mouse_up(ev, w, cx), cx);
     bind_rmb(r, false, cx).into_any_element()
 }

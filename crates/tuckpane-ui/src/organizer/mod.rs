@@ -1074,7 +1074,7 @@ impl OrganizerWindowView {
     }
     pub(crate) fn on_collapsed_hover(&mut self, is_st: bool, hov: bool, w: &mut W, cx: &mut Cx) {
         self.compact_hovered = hov;
-        let (exp, delay, style, red) = {
+        let (exp, delay, red) = {
             let c = self.ctrl(cx);
             let s = c.settings();
             let d = pick(
@@ -1083,17 +1083,12 @@ impl OrganizerWindowView {
                 s.hover_expand_delay_ms,
             );
             let r = !should_animate(c, w);
-            (
-                is_st || s.expand_on_hover,
-                d.max(0) as u64,
-                s.compact_visual_style,
-                r,
-            )
+            (is_st || s.expand_on_hover, d.max(0) as u64, r)
         };
         if is_st {
             self.overlays.set_flag(OV_TAB, hov, red);
         } else {
-            self.compact_motion.set_hovered(hov, style, red);
+            self.compact_motion.set_hovered(hov, red);
         }
         if !hov {
             if !is_st {
@@ -1257,20 +1252,6 @@ impl OrganizerWindowView {
             self.ensure_pre_draw(w, cx);
         }
         cx.notify();
-    }
-    pub(crate) fn on_compact_mouse_move(&mut self, ev: &MMove, w: &mut W, cx: &mut Cx) {
-        if self.has_active_drag_session() {
-            return;
-        }
-        let (red, vp) = (self.reduce(w, cx), w.viewport_size());
-        let nx = (f32::from(ev.position.x) / f32::from(vp.width).max(1.0)).clamp(0.0, 1.0);
-        let ny = (f32::from(ev.position.y) / f32::from(vp.height).max(1.0)).clamp(0.0, 1.0);
-        let sf = w.scale_factor();
-        self.compact_motion
-            .set_pointer_parallax_norm(nx, ny, sf, red);
-        if !red && !self.compact_motion.is_settled() {
-            cx.notify();
-        }
     }
     pub(crate) fn on_compact_mouse_up(&mut self, ev: &MUp, w: &mut W, cx: &mut Cx) {
         let red = self.reduce(w, cx);
@@ -3171,7 +3152,7 @@ impl OrganizerWindowView {
                     self.aux.tab_marker = None;
                 }
             }
-            sh_act |= self.overlays.step(dt, red) | self.compact_motion.step(dt, sf, red);
+            sh_act |= self.overlays.step(dt, red) | self.compact_motion.step(dt, red);
             if is_compact_list(&live) && self.tx.resting_expanded {
                 let lm = CompactListMetrics::compute(&live, items.len());
                 sh_act |=
