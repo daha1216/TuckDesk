@@ -416,6 +416,18 @@ impl SystemPage {
                 Spv::Danger,
                 p.tr("需修复", "Needs repair", "要修復"),
             ),
+            Status::Unverified => {
+                return any(setting_action_row(
+                    p.t,
+                    p.s(&format!("{pref}Title")),
+                    Some(p.s("ContextMenuUnverified").into()),
+                    status_pill(
+                        p.t,
+                        Spv::Warning,
+                        p.tr("无法确认", "Unverified", "確認不可"),
+                    ),
+                ));
+            }
             Status::OtherCopy => (
                 "OtherCopy",
                 Spv::Warning,
@@ -438,7 +450,12 @@ impl SystemPage {
                 c.sync_context_menu(scope, *v, false, cx)
             });
         });
-        let trail = row(10.0).ch2(status_pill(p.t, pv, pt), sw);
+        // A stale desktop registration needs an explicit repair, not a second
+        // switch that cannot safely claim another installation's menu.
+        let trail = row(10.0).child(status_pill(p.t, pv, pt)).when(
+            !(scope == Scope::DesktopBackground && status == Status::Broken),
+            |d| d.child(sw),
+        );
         let main = setting_action_row(
             p.t,
             p.s(&format!("{pref}Title")),

@@ -32,7 +32,7 @@ impl Default for I18n {
     }
 }
 impl I18n {
-    pub const EXPECTED_KEY_COUNT: usize = 535;
+    pub const EXPECTED_KEY_COUNT: usize = 536;
     pub const fn new(language: AppLanguage) -> Self {
         Self { language }
     }

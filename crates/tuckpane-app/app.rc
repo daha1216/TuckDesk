@@ -2,8 +2,8 @@
 1 24 "app.manifest"
 
 1 VERSIONINFO
-FILEVERSION 0,2,0,7
-PRODUCTVERSION 0,2,0,7
+FILEVERSION 0,2,0,8
+PRODUCTVERSION 0,2,0,8
 FILEOS 0x40004
 FILETYPE 0x1
 BEGIN
@@ -15,9 +15,9 @@ BEGIN
             VALUE "FileDescription", "TuckDesk"
             VALUE "InternalName", "TuckDesk"
             VALUE "OriginalFilename", "TuckDesk.exe"
-            VALUE "FileVersion", "0.2.0-preview.7"
+            VALUE "FileVersion", "0.2.0-preview.8"
             VALUE "ProductName", "TuckDesk"
-            VALUE "ProductVersion", "0.2.0-preview.7"
+            VALUE "ProductVersion", "0.2.0-preview.8"
         END
     END
     BLOCK "VarFileInfo"

@@ -34,6 +34,8 @@ pub enum Win32Error {
     InvalidArgument(String),
     #[error("desktop shell view (SHELLDLL_DefView) not found")]
     DesktopViewNotFound,
+    #[error("context menu owner could not be verified or belongs to another copy")]
+    ContextMenuOwnership,
     #[error("hotkey conflict: {0}")]
     HotkeyConflict(String),
     #[error("{0}: {1}")]

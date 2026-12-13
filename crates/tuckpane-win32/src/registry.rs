@@ -332,13 +332,14 @@ pub enum ContextMenuStatus {
     Enabled,
     Broken,
     OtherCopy,
+    Unverified,
 }
 #[allow(private_bounds)]
 pub struct ContextMenuService<S: RegStore = LiveHkcu> {
     store: S,
     exe: PathBuf,
     scope: ContextMenuScope,
-    exists: fn(&Path) -> bool,
+    exists: fn(&Path) -> std::io::Result<bool>,
     notify: fn(),
 }
 impl ContextMenuService<LiveHkcu> {
@@ -347,7 +348,7 @@ impl ContextMenuService<LiveHkcu> {
             LiveHkcu,
             exe,
             scope,
-            |p| p.is_file(),
+            Path::try_exists,
             notify_shell_assoc_changed,
         )
     }
@@ -358,7 +359,7 @@ impl<S: RegStore> ContextMenuService<S> {
         store: S,
         exe: PathBuf,
         scope: ContextMenuScope,
-        exists: fn(&Path) -> bool,
+        exists: fn(&Path) -> std::io::Result<bool>,
         notify: fn(),
     ) -> Self {
         Self {
@@ -369,39 +370,71 @@ impl<S: RegStore> ContextMenuService<S> {
             notify,
         }
     }
-    fn target_exe(&self) -> Result<Option<PathBuf>> {
-        if self.scope == ContextMenuScope::DesktopBackground
-            && let Some(verb) = self.store.read(DESK_VERB)?
-            && find_str(&verb, "SubCommands") == Some("")
-        {
-            let Some(exe) = find_str(&verb, "OwnerExecutable")
-                .map(PathBuf::from)
-                .filter(|p| p.is_absolute())
-            else {
-                return Ok(None);
-            };
-            for (name, flag) in DESKTOP_ACTIONS {
-                let child = desktop_verb(name);
-                let label = self.store.read(&child)?;
-                let command = self.store.read(&format!(r"{child}\command"))?;
-                if !label
-                    .as_ref()
-                    .and_then(|v| find_str(v, "MUIVerb"))
-                    .is_some_and(|s| !s.trim().is_empty())
-                    || !command
-                        .as_ref()
-                        .and_then(|v| find_str(v, ""))
-                        .is_some_and(|s| s.eq_ignore_ascii_case(&desktop_command(&exe, flag)))
-                {
-                    return Ok(None);
-                }
-            }
-            return Ok(Some(exe));
-        }
+    fn single_target(&self) -> Result<Option<PathBuf>> {
         let m = self.store.read(&self.scope.cmd_key())?;
         Ok(self
             .scope
             .parse_exe(m.as_ref().and_then(|v| find_str(v, ""))))
+    }
+    /// A legacy command can still belong to a live installation. Verify its
+    /// target independently of whether the menu has the current cascade layout.
+    fn desktop_state(&self, verb: &RegMap) -> Result<ContextMenuState> {
+        use ContextMenuStatus::*;
+        let unverified = ContextMenuState {
+            status: Unverified,
+            executable: None,
+        };
+        let legacy = self.store.read(&self.scope.cmd_key())?;
+        let command = legacy.as_ref().and_then(|m| find_str(m, ""));
+        let owner = find_str(verb, "OwnerExecutable").map(Path::new);
+        let target = self.scope.parse_exe(command);
+        let Some(exe) = owner.or(target.as_deref()).filter(|p| p.is_absolute()) else {
+            return Ok(unverified);
+        };
+        if legacy.is_some() && target.as_deref().is_none_or(|t| !same_path_icase(t, exe)) {
+            return Ok(unverified);
+        }
+
+        let mut complete = legacy.is_none()
+            && find_str(verb, "SubCommands") == Some("")
+            && find_str(verb, "MUIVerb") == Some("TuckDesk");
+        let mut linked = legacy.is_some();
+        for (name, flag) in DESKTOP_ACTIONS {
+            let child = desktop_verb(name);
+            let label = self.store.read(&child)?;
+            complete &= label
+                .as_ref()
+                .and_then(|v| find_str(v, "MUIVerb"))
+                .is_some_and(|s| !s.trim().is_empty());
+            let Some(cmd) = self.store.read(&format!(r"{child}\command"))? else {
+                complete = false;
+                continue;
+            };
+            if !find_str(&cmd, "")
+                .is_some_and(|s| s.eq_ignore_ascii_case(&desktop_command(exe, flag)))
+            {
+                return Ok(unverified);
+            }
+            linked = true;
+        }
+        let status = if same_path_icase(exe, &self.exe) {
+            if complete { Enabled } else { Broken }
+        } else if (self.exists)(exe)? {
+            OtherCopy
+        } else if linked
+            && owner.is_some()
+            && exe.file_name().and_then(|s| s.to_str()).is_some_and(|s| {
+                s.eq_ignore_ascii_case("TuckPane.exe") || s.eq_ignore_ascii_case("TuckDesk.exe")
+            })
+        {
+            Broken
+        } else {
+            Unverified
+        };
+        Ok(ContextMenuState {
+            status,
+            executable: Some(exe.to_owned()),
+        })
     }
     /// Defaults never repair, take over a verb, or reverse an explicit opt-out.
     pub fn accepts_install_default(&self) -> Result<bool> {
@@ -413,12 +446,8 @@ impl<S: RegStore> ContextMenuService<S> {
     }
     pub fn read_state(&self) -> Result<ContextMenuState> {
         let (vk, pk) = self.scope.keys();
-        let (verb, pref, tgt) = (
-            self.store.read(vk)?,
-            self.store.read(pk)?,
-            self.target_exe()?,
-        );
-        let Some(verb) = verb else {
+        let Some(verb) = self.store.read(vk)? else {
+            let pref = self.store.read(pk)?;
             let status = if pref.as_ref().and_then(|m| find_dword(m, "Enabled")) == Some(1) {
                 ContextMenuStatus::Broken
             } else {
@@ -432,23 +461,19 @@ impl<S: RegStore> ContextMenuService<S> {
                     .map(PathBuf::from),
             });
         };
-        let ok = match self.scope {
-            ContextMenuScope::DesktopBackground => {
-                find_str(&verb, "SubCommands") == Some("")
-                    && find_str(&verb, "MUIVerb") == Some("TuckDesk")
-            }
-            ContextMenuScope::Directory | ContextMenuScope::File => {
-                find_str(&verb, "MultiSelectModel") == Some(self.scope.selection_model())
-                    && find_str(&verb, "").is_some_and(|s| !s.trim().is_empty())
-            }
-        };
+        if self.scope == ContextMenuScope::DesktopBackground {
+            return self.desktop_state(&verb);
+        }
+        let ok = find_str(&verb, "MultiSelectModel") == Some(self.scope.selection_model())
+            && find_str(&verb, "").is_some_and(|s| !s.trim().is_empty());
+        let tgt = self.single_target()?;
         let Some(t) = tgt else {
             return Ok(ContextMenuState {
                 status: ContextMenuStatus::Broken,
                 executable: find_str(&verb, "OwnerExecutable").map(PathBuf::from),
             });
         };
-        let status = if !(self.exists)(&t) || !ok {
+        let status = if !(self.exists)(&t)? || !ok {
             ContextMenuStatus::Broken
         } else if same_path_icase(&t, &self.exe) {
             ContextMenuStatus::Enabled
@@ -463,10 +488,17 @@ impl<S: RegStore> ContextMenuService<S> {
     /// Keep the existing application-owned verb key, replacing the old single
     /// command with a native Explorer cascade. No shared CommandStore entries.
     pub fn enable_desktop(&mut self, labels: [&str; 4]) -> Result<()> {
-        if self.scope != ContextMenuScope::DesktopBackground || !(self.exists)(&self.exe) {
+        self.write_desktop(labels, false)
+    }
+    /// Only the explicit repair action may adopt a verified, missing executable.
+    pub fn repair_desktop(&mut self, labels: [&str; 4]) -> Result<()> {
+        self.write_desktop(labels, true)
+    }
+    fn write_desktop(&mut self, labels: [&str; 4], repair: bool) -> Result<()> {
+        if self.scope != ContextMenuScope::DesktopBackground || !(self.exists)(&self.exe)? {
             return Err(Win32Error::msg("registry", "invalid desktop menu target"));
         }
-        self.ensure_owner()?;
+        self.ensure_owner(repair)?;
         let exe = self.exe.clone();
         let owner = RegVal::Str(exe.to_string_lossy().into_owned());
         let icon = RegVal::Str(format!("\"{}\",0", exe.display()));
@@ -501,7 +533,7 @@ impl<S: RegStore> ContextMenuService<S> {
         if self.scope == ContextMenuScope::DesktopBackground {
             return self.enable_desktop([label, "New note", "New to-do", "Organize desktop"]);
         }
-        if !(self.exists)(&self.exe) {
+        if !(self.exists)(&self.exe)? {
             return Err(Win32Error::msg(
                 "registry",
                 format!("missing exe: {}", self.exe.display()),
@@ -530,27 +562,37 @@ impl<S: RegStore> ContextMenuService<S> {
             s.write(pk, &pref)
         })
     }
-    fn ensure_owner(&self) -> Result<()> {
+    fn ensure_owner(&self, repair: bool) -> Result<()> {
         let (vk, _) = self.scope.keys();
-        if let Some(verb) = self.store.read(vk)? {
-            let owner = self
-                .target_exe()?
-                .or_else(|| find_str(&verb, "OwnerExecutable").map(PathBuf::from));
-            if owner
-                .as_deref()
-                .is_none_or(|o| !same_path_icase(o, &self.exe))
-            {
-                return Err(Win32Error::msg(
-                    "registry",
-                    "context menu owned by another copy",
-                ));
+        let Some(verb) = self.store.read(vk)? else {
+            return Ok(());
+        };
+        let allowed = if self.scope == ContextMenuScope::DesktopBackground {
+            let state = self.desktop_state(&verb)?;
+            match state.status {
+                ContextMenuStatus::Enabled => true,
+                ContextMenuStatus::Broken => {
+                    repair
+                        || state
+                            .executable
+                            .as_deref()
+                            .is_some_and(|o| same_path_icase(o, &self.exe))
+                }
+                _ => false,
             }
+        } else {
+            self.single_target()?
+                .or_else(|| find_str(&verb, "OwnerExecutable").map(PathBuf::from))
+                .is_some_and(|o| same_path_icase(&o, &self.exe))
+        };
+        if !allowed {
+            return Err(Win32Error::ContextMenuOwnership);
         }
         Ok(())
     }
     pub fn disable(&mut self) -> Result<()> {
         let (vk, pk) = self.scope.keys();
-        self.ensure_owner()?;
+        self.ensure_owner(false)?;
         let pref = kv([
             ("Enabled", RegVal::Dword(0)),
             (
@@ -653,7 +695,7 @@ mod tests {
         let exe = PathBuf::from(r"C:\Program Files\TuckDesk\TuckDesk.exe");
         let scope = ContextMenuScope::DesktopBackground;
         let mut service =
-            ContextMenuService::new_inner(Mem::default(), exe.clone(), scope, |_| true, || {});
+            ContextMenuService::new_inner(Mem::default(), exe.clone(), scope, |_| Ok(true), || {});
         let legacy = scope.cmd_key();
         service
             .store
@@ -697,7 +739,7 @@ mod tests {
             service.store.clone(),
             r"D:\Other.exe".into(),
             scope,
-            |_| true,
+            |_| Ok(true),
             || {},
         );
         assert_eq!(
@@ -723,6 +765,110 @@ mod tests {
         );
     }
 
+    fn legacy_desktop() -> ContextMenuService<Mem> {
+        let scope = ContextMenuScope::DesktopBackground;
+        let old = Path::new(r"C:\Old\TuckPane.exe");
+        let mut store = Mem::default();
+        let owner = RegVal::Str(old.display().to_string());
+        store
+            .write(
+                DESK_VERB,
+                &kv([
+                    ("", RegVal::Str("TuckPane".into())),
+                    ("OwnerExecutable", owner.clone()),
+                ]),
+            )
+            .unwrap();
+        store
+            .write(
+                &scope.cmd_key(),
+                &kv([("", RegVal::Str(scope.build_cmd(old)))]),
+            )
+            .unwrap();
+        store
+            .write(
+                DESK_PREF,
+                &kv([("Enabled", RegVal::Dword(1)), ("OwnerExecutable", owner)]),
+            )
+            .unwrap();
+        ContextMenuService::new_inner(
+            store,
+            r"C:\Now\TuckDesk.exe".into(),
+            scope,
+            |p| Ok(p != Path::new(r"C:\Old\TuckPane.exe")),
+            || {},
+        )
+    }
+
+    #[test]
+    fn only_explicit_repair_can_rebind_a_removed_tuckpane_desktop_menu() {
+        let mut svc = legacy_desktop();
+        let labels = ["新建抽屉", "新建便签", "新建待办", "整理桌面"];
+        let old = svc.store.keys.clone();
+        assert_eq!(svc.read_state().unwrap().status, ContextMenuStatus::Broken);
+        assert!(!svc.accepts_install_default().unwrap());
+        assert!(svc.disable().is_err());
+        assert!(svc.enable_desktop(labels).is_err());
+        assert_eq!(svc.store.keys, old);
+        svc.store.fail = Some(DESK_PREF);
+        assert!(svc.repair_desktop(labels).is_err());
+        assert_eq!(svc.store.keys, old);
+        svc.store.fail = None;
+        svc.repair_desktop(labels).unwrap();
+        let state = svc.read_state().unwrap();
+        assert_eq!(state.status, ContextMenuStatus::Enabled);
+        assert_eq!(state.executable.as_ref(), Some(&svc.exe));
+        assert!(svc.store.read(&svc.scope.cmd_key()).unwrap().is_none());
+        let pref = svc.store.read(DESK_PREF).unwrap().unwrap();
+        assert_eq!(find_str(&pref, "OwnerExecutable"), svc.exe.to_str());
+        svc.disable().unwrap();
+        assert_eq!(
+            svc.read_state().unwrap().status,
+            ContextMenuStatus::Disabled
+        );
+    }
+
+    #[test]
+    fn repair_rechecks_the_target_and_preserves_live_or_unverified_registrations() {
+        let mut svc = legacy_desktop();
+        let labels = ["Drawer", "Note", "Todo", "Organize"];
+        assert_eq!(svc.read_state().unwrap().status, ContextMenuStatus::Broken);
+        let old = svc.store.keys.clone();
+        svc.exists = |_| Ok(true);
+        assert_eq!(
+            svc.read_state().unwrap().status,
+            ContextMenuStatus::OtherCopy
+        );
+        assert!(svc.repair_desktop(labels).is_err());
+        svc.exists = |p| {
+            if p.ends_with("TuckPane.exe") {
+                Err(std::io::ErrorKind::PermissionDenied.into())
+            } else {
+                Ok(true)
+            }
+        };
+        assert!(svc.repair_desktop(labels).is_err());
+        assert_eq!(svc.store.keys, old);
+
+        let mut svc = legacy_desktop();
+        let key = svc.scope.cmd_key();
+        for cmd in [
+            r#""C:\Now\TuckDesk.exe" --create-organizer"#,
+            r#""C:\Old\TuckPane.exe" --unknown"#,
+        ] {
+            svc.store
+                .set_val(&key, "", RegVal::Str(cmd.into()))
+                .unwrap();
+            let conflict = svc.store.keys.clone();
+            assert_eq!(
+                svc.read_state().unwrap().status,
+                ContextMenuStatus::Unverified
+            );
+            assert!(svc.repair_desktop(labels).is_err());
+            assert_eq!(svc.store.keys, conflict);
+        }
+    }
+
     #[test]
     fn install_defaults_respect_opt_out_and_existing_verbs() {
         for scope in [
@@ -733,7 +879,7 @@ mod tests {
                 Mem::default(),
                 PathBuf::from(r"C:\App\TuckDesk.exe"),
                 scope,
-                |_| true,
+                |_| Ok(true),
                 || {},
             );
             assert!(svc.accepts_install_default().unwrap());
@@ -756,7 +902,7 @@ mod tests {
             Mem::default(),
             PathBuf::from(r"C:\App Files\TuckDesk.exe"),
             scope,
-            |_| true,
+            |_| Ok(true),
             || {},
         );
         assert_eq!(
@@ -809,7 +955,7 @@ mod tests {
             PathBuf::from(r"C:\B\TuckPane.exe"),
         );
         let mk = |st, p| {
-            ContextMenuService::new_inner(st, p, ContextMenuScope::Directory, |_| true, || {})
+            ContextMenuService::new_inner(st, p, ContextMenuScope::Directory, |_| Ok(true), || {})
         };
         let mut sa = mk(Mem::default(), a.clone());
         sa.enable("Create Organizer Here").unwrap();

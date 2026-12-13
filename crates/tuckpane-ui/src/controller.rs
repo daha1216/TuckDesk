@@ -620,10 +620,11 @@ impl AppController {
             if s.paths.is_test_mode { fb } else { StartupRegistryService::live().is_enabled().unwrap_or(fb) }
         };
         context_menu_state(scope: ContextMenuScope) -> ContextMenuState : |s| {
-            let off = ContextMenuState { status: ContextMenuStatus::Disabled, executable: None };
-            if s.paths.is_test_mode { return off; }
-            let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("TuckDesk.exe"));
-            ContextMenuService::live(exe, scope).read_state().unwrap_or(off)
+            let state = |status| ContextMenuState { status, executable: None };
+            if s.paths.is_test_mode { return state(ContextMenuStatus::Disabled); }
+            let Ok(exe) = std::env::current_exe() else { return state(ContextMenuStatus::Unverified); };
+            ContextMenuService::live(exe, scope).read_state()
+                .unwrap_or_else(|_| state(ContextMenuStatus::Unverified))
         };
         icon_prefetch_paths(id: Uuid, expanding: bool) -> Vec<String> : |s| {
             let Some(sn) = s.folder_snapshot(id) else { return Vec::new(); };
@@ -962,15 +963,21 @@ impl AppController {
             if s.paths.is_test_mode { return Ok(s.context_menu_state(scope)); }
             let exe = err_str(std::env::current_exe())?;
             let mut svc = ContextMenuService::live(exe, scope);
-            if !(repair_only || enable) {
-                err_str(svc.disable())?;
+            let result = if !(repair_only || enable) {
+                svc.disable()
             } else if scope == ContextMenuScope::DesktopBackground {
-                let organize = crate::console::tr(s.language(),"整理桌面","Organize desktop","デスクトップを整理");
-                err_str(svc.enable_desktop([s.i18n.get("DesktopMenuCommand"),s.i18n.get("ContextNewNote"),s.i18n.get("ContextNewTodo"),organize]))?;
+                let organize = crate::console::tr(s.language(), "整理桌面", "Organize desktop", "デスクトップを整理");
+                let labels = [s.i18n.get("DesktopMenuCommand"), s.i18n.get("ContextNewNote"),
+                              s.i18n.get("ContextNewTodo"), organize];
+                if repair_only { svc.repair_desktop(labels) } else { svc.enable_desktop(labels) }
             } else {
-                let label=if scope == ContextMenuScope::File {"FileMenuCommand"} else {"FolderMenuCommand"};
-                err_str(svc.enable(s.i18n.get(label)))?;
-            }
+                let label = if scope == ContextMenuScope::File { "FileMenuCommand" } else { "FolderMenuCommand" };
+                svc.enable(s.i18n.get(label))
+            };
+            result.map_err(|e| match e {
+                tuckpane_win32::Win32Error::ContextMenuOwnership => s.i18n.get("ContextMenuUnverified").to_string(),
+                _ => e.to_string(),
+            })?;
             let next = err_str(svc.read_state())?; cx.notify(); Ok(next)
         };
         tidy_edge_stack(edge: Option<Edge>, cx: &mut Context<Self>) -> usize : |s| {
