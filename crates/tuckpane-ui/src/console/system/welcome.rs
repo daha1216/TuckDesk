@@ -8,7 +8,7 @@ pub(super) struct Welcome {
     ready: bool,
 }
 
-fn name(lang: AppLanguage, preset: &str) -> &'static str {
+pub(super) fn name(lang: AppLanguage, preset: &str) -> &'static str {
     match preset {
         "documents" => tr(lang, "文档", "Documents", "書類"),
         "images" => tr(lang, "图片", "Images", "画像"),

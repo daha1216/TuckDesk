@@ -1,6 +1,7 @@
 use gpui_kit::component::switch::Switch;
 
 use crate::console::prelude::*;
+use crate::motion::{self, LazyFrameClock};
 
 const H_MIN: f32 = Gs::MINIMUM_HOVER_DELAY_MS as f32;
 const H_MAX: f32 = Gs::MAXIMUM_HOVER_DELAY_MS as f32;
@@ -60,6 +61,8 @@ inter_specs! {
 pub(crate) struct InteractionPage {
     controller: Ctrl,
     sliders: [Sl; 6],
+    drop_pill: GlidePill,
+    anim_clock: LazyFrameClock,
 
     _subscriptions: Vec<Subscription>,
 }
@@ -68,12 +71,15 @@ impl InteractionPage {
     pub fn new(ctrl: Ctrl, w: &mut Window, cx: &mut Context<Self>) -> Self {
         let c = ctrl.read(cx);
         let s = c.settings().clone();
+        let drop_pill = GlidePill::new(usize::from(c.state().extensions.move_on_drop));
         let (sliders, subs) =
             build_indexed_sliders(&SLIDER_CFG, &s, read_sl, write_sl, &ctrl, w, cx);
 
         Self {
             controller: ctrl,
             sliders,
+            drop_pill,
+            anim_clock: LazyFrameClock::new(),
 
             _subscriptions: subs,
         }
@@ -96,6 +102,55 @@ impl Render for InteractionPage {
         let t = p.t;
         let ms = |v: i32| i18n.format("MillisecondsFormat", &[&v.to_string()]);
         let sl = |k: &str, i: usize, v: String| p.sl(k, &self.sliders[i], v, 176.0);
+
+        let move_on_drop = c.state().extensions.move_on_drop;
+        let selected = usize::from(move_on_drop);
+        let animate = motion::should_animate_cx(c, cx);
+        self.drop_pill
+            .sync_target(selected, animate, w.scale_factor());
+        advance_pill_clock(
+            animate,
+            &mut self.anim_clock,
+            "console.drop",
+            &mut [&mut self.drop_pill],
+            w,
+        );
+        let hint = if move_on_drop {
+            p.tr(
+                "原文件会移入抽屉。按住 Ctrl 可临时复制。程序和安装包只建快捷方式。",
+                "Moves the original. Hold Ctrl to copy. Apps and installers become shortcuts.",
+                "元のファイルを移動します。Ctrl でコピー。アプリとインストーラーはショートカットのみです。",
+            )
+        } else {
+            p.tr(
+                "保留原文件，在抽屉里创建副本。按住 Shift 可临时移动。",
+                "Keep the original and put a copy in the drawer. Hold Shift to move.",
+                "元のファイルを残し、引き出しにコピーします。Shift で移動します。",
+            )
+        };
+        let ctrl = self.controller.clone();
+        let drop_row = setting_segmented_row(
+            t,
+            p.tr(
+                "拖入普通抽屉时",
+                "When dropping into a drawer",
+                "引き出しにドロップしたとき",
+            ),
+            Some(hint.into()),
+            "inter-file-drop",
+            &[
+                p.tr("复制", "Copy", "コピー").into(),
+                p.tr("移动", "Move", "移動").into(),
+            ],
+            selected,
+            &self.drop_pill,
+            move |index, _, cx| ctrl.update(cx, |c, cx| c.set_move_on_drop(index == 1, cx)),
+        );
+        let card_drop = p.card(
+            Ic::FolderOpen,
+            p.tr("文件拖放", "File drops", "ファイルのドラッグ＆ドロップ"),
+            [any(drop_row)],
+        );
 
         let r_ch = p.tsl(
             &s,
@@ -188,11 +243,11 @@ impl Render for InteractionPage {
 
         let hdr = p.header(
             "InteractionTitle",
-            "调整抽屉展开、智能吸附、网格摆放与中转站灵敏度。",
-            "Adjust drawer behavior, snapping, grid placement and station sensitivity.",
-            "引き出し、スナップ、グリッドとステーションの感度を設定します。",
+            "设置文件拖放、抽屉展开、网格摆放与中转站灵敏度。",
+            "Adjust file drops, drawer behavior, grid placement and station sensitivity.",
+            "ファイル操作、引き出し、グリッドとステーションの感度を設定します。",
         );
-        let secs = [card_hover, card_beh, card_time, card_st].map(any);
+        let secs = [card_drop, card_hover, card_beh, card_time, card_st].map(any);
         page_scroll_shell("console-interaction-scroll", 16.0, hdr, secs)
     }
 }

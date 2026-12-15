@@ -6,7 +6,8 @@ use crate::error::{DibSurface, OleStaGuard, Result, Win32Error, pcw, to_wide_nul
 use crate::shell_ops::{data_object_has_hdrop, read_hdrop_paths};
 use crate::window::{RawHwnd, set_transitions_disabled};
 pub use source::queue_file_drag;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use windows::Win32::Foundation::{DRAGDROP_E_ALREADYREGISTERED, HWND, POINT, POINTL, SIZE};
 use windows::Win32::Graphics::Gdi::{AC_SRC_OVER, BLENDFUNCTION, BitBlt, CAPTUREBLT, SRCCOPY};
@@ -67,23 +68,29 @@ pub fn negotiate_drop_effect(
         (keys.0 & MK_SHIFT.0) != 0,
         (keys.0 & MK_ALT) != 0,
     );
-    if ((c && s) || a) && hl {
-        return DropEffect::Link;
+    // A missing source capability must never upgrade Copy or Link to Move.
+    if (c && s) || a {
+        return if hl {
+            DropEffect::Link
+        } else {
+            DropEffect::None
+        };
     }
-    if c && !s && hc {
-        return DropEffect::Copy;
+    if c {
+        return if hc {
+            DropEffect::Copy
+        } else {
+            DropEffect::None
+        };
     }
-    if s && !c && hm {
-        return DropEffect::Move;
-    }
-    match def {
-        DropEffect::Move if hm => DropEffect::Move,
-        DropEffect::Copy if hc => DropEffect::Copy,
-        DropEffect::Link if hl => DropEffect::Link,
-        _ if hm => DropEffect::Move,
-        _ if hc => DropEffect::Copy,
-        _ if hl => DropEffect::Link,
-        _ => DropEffect::None,
+    if (s || def == DropEffect::Move) && hm {
+        DropEffect::Move
+    } else if hc {
+        DropEffect::Copy
+    } else if hl {
+        DropEffect::Link
+    } else {
+        DropEffect::None
     }
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -110,53 +117,75 @@ pub enum OleDropEvent {
         effect: DropEffect,
     },
 }
+enum ExternalDrops {
+    System,
+    Desktop(PathBuf),
+    Drawer(fn(&Path) -> bool),
+}
+
 #[implement(IDropTarget)]
 struct DropTarget {
     hwnd: RawHwnd,
     def: DropEffect,
-    desktop: Option<std::path::PathBuf>,
-    external: AtomicBool,
+    external: ExternalDrops,
+    move_on_drop: Arc<AtomicBool>,
+    protected: AtomicBool,
     tx: async_channel::Sender<OleDropEvent>,
     has_files: AtomicBool,
 }
 impl DropTarget_Impl {
-    fn classify_sources(&self, paths: &[std::path::PathBuf]) {
-        let external = if let Some(origin) = source::current() {
-            !origin.movable
-        } else {
-            self.desktop.as_ref().is_some_and(|d| {
-                paths.iter().any(|p| {
-                    !p.parent().is_some_and(|parent| {
-                        parent.as_os_str().eq_ignore_ascii_case(d.as_os_str())
-                    }) || p.extension().is_some_and(|x| {
+    fn classify_sources(&self, paths: &[PathBuf]) {
+        let protected = match &self.external {
+            ExternalDrops::System => false,
+            ExternalDrops::Desktop(d) => paths.iter().any(|p| {
+                !p.parent()
+                    .is_some_and(|parent| parent.as_os_str().eq_ignore_ascii_case(d.as_os_str()))
+                    || p.extension().is_some_and(|x| {
                         ["exe", "com", "scr", "msi"]
                             .iter()
                             .any(|ext| x.eq_ignore_ascii_case(ext))
                     })
-                })
-            })
+            }),
+            // A mixed selection still moves eligible items. The controller
+            // enforces the program/installer exception for each file.
+            ExternalDrops::Drawer(is_program) => paths.iter().all(|p| is_program(p)),
         };
-        self.external.store(external, Ordering::Release);
+        self.protected.store(protected, Ordering::Release);
+    }
+    fn action(&self, allowed: DROPEFFECT, keys: MODIFIERKEYS_FLAGS) -> DropEffect {
+        let origin = source::current();
+        if origin.is_some_and(|drag| drag.hwnd == self.hwnd) {
+            return DropEffect::None;
+        }
+        if self.def == DropEffect::Link {
+            return negotiate_drop_effect(allowed, keys, DropEffect::Link);
+        }
+        let from_explorer = origin.is_none() && matches!(self.external, ExternalDrops::Drawer(_));
+        // The worker owns the entire move. A move-only source could interpret
+        // a successful Drop as permission to delete the file before we start.
+        if from_explorer && allowed.0 & DROPEFFECT_COPY.0 == 0 {
+            return negotiate_drop_effect(allowed, keys, DropEffect::Link);
+        }
+        let default = if from_explorer && !self.move_on_drop.load(Ordering::Acquire) {
+            DropEffect::Copy
+        } else {
+            self.def
+        };
+        let protected = origin.map_or_else(
+            || self.protected.load(Ordering::Acquire),
+            |drag| !drag.movable,
+        );
+        let ctrl_copy = keys.0 & (MK_CONTROL.0 | MK_SHIFT.0 | MK_ALT) == MK_CONTROL.0;
+        let default_copy = default == DropEffect::Copy && keys.0 & MK_SHIFT.0 == 0;
+        if protected && !ctrl_copy && !default_copy {
+            negotiate_drop_effect(allowed, keys, DropEffect::Link)
+        } else {
+            negotiate_drop_effect(allowed, keys, default)
+        }
     }
     fn eff(&self, pdw: *mut DROPEFFECT, keys: MODIFIERKEYS_FLAGS, ok: bool) -> DropEffect {
-        let al = if pdw.is_null() {
-            DROPEFFECT_NONE
-        } else {
-            unsafe { *pdw }
-        };
-        let e = if ok && !source::current().is_some_and(|drag| drag.hwnd == self.hwnd) {
-            if self.external.load(Ordering::Acquire) && self.def != DropEffect::Link {
-                if keys.0 & MK_CONTROL.0 != 0
-                    && keys.0 & MK_SHIFT.0 == 0
-                    && al.0 & DROPEFFECT_COPY.0 != 0
-                {
-                    DropEffect::Copy
-                } else {
-                    negotiate_drop_effect(al, keys, DropEffect::Link)
-                }
-            } else {
-                negotiate_drop_effect(al, keys, self.def)
-            }
+        let e = if ok && !pdw.is_null() {
+            self.action(unsafe { *pdw }, keys)
         } else {
             DropEffect::None
         };
@@ -235,28 +264,32 @@ impl IDropTarget_Impl for DropTarget_Impl {
             let _ = self
                 .tx
                 .try_send(OleDropEvent::DragLeave { hwnd: self.hwnd });
-        } else if self
-            .tx
-            .try_send(OleDropEvent::Drop {
+        } else {
+            let sent = self.tx.try_send(OleDropEvent::Drop {
                 hwnd: self.hwnd,
                 from_drawer: source::current().map(|s| s.drawer),
                 paths,
                 cursor: PhysicalPoint::new(pt.x, pt.y),
                 effect,
-            })
-            .is_err()
-            && !p.is_null()
-        {
-            // Never acknowledge a move for which no consumer is available.
-            unsafe {
-                *p = DROPEFFECT_NONE;
+            });
+            if !p.is_null() {
+                if sent.is_err() {
+                    unsafe { *p = DROPEFFECT_NONE };
+                } else if effect == DropEffect::Move
+                    && source::current().is_none()
+                    && matches!(self.external, ExternalDrops::Drawer(_))
+                {
+                    // Only acknowledge delivery of paths to the external source.
+                    // The queued event retains Move for our non-replacing transfer.
+                    unsafe { *p = DROPEFFECT_COPY };
+                }
             }
         }
         Ok(())
     }
 }
 pub_structs! {
-    pub struct DropTargetRegistration { hwnd: RawHwnd, target: IDropTarget, rx: async_channel::Receiver<OleDropEvent>, owned: bool, _ole: OleStaGuard }
+    pub struct DropTargetRegistration { hwnd: RawHwnd, target: IDropTarget, move_on_drop: Arc<AtomicBool>, rx: async_channel::Receiver<OleDropEvent>, owned: bool, _ole: OleStaGuard }
     #[derive(Default)]
     pub struct TransitionBridgeOverlay { hwnd: HWND, visible: bool, was_topmost: bool, rect: PhysicalRect }
 }
@@ -270,18 +303,31 @@ impl DropTargetRegistration {
         cap: usize,
         desktop: Option<std::path::PathBuf>,
     ) -> Result<Self> {
-        Self::install(hwnd, def, cap, desktop, false)
+        Self::install(
+            hwnd,
+            def,
+            cap,
+            desktop.map_or(ExternalDrops::System, ExternalDrops::Desktop),
+            false,
+        )
     }
     /// Only for the app's own GPUI windows. GPUI registers its default handler
     /// first and owns RevokeDragDrop at window destruction.
-    pub fn register_gpui_drawer(hwnd: RawHwnd, def: DropEffect, desktop: PathBuf) -> Result<Self> {
-        Self::install(hwnd, def, 32, Some(desktop), true)
+    pub fn register_gpui_drawer(
+        hwnd: RawHwnd,
+        def: DropEffect,
+        is_program: fn(&Path) -> bool,
+    ) -> Result<Self> {
+        Self::install(hwnd, def, 32, ExternalDrops::Drawer(is_program), true)
+    }
+    pub fn set_move_on_drop(&self, enabled: bool) {
+        self.move_on_drop.store(enabled, Ordering::Release);
     }
     fn install(
         hwnd: RawHwnd,
         def: DropEffect,
         cap: usize,
-        desktop: Option<PathBuf>,
+        external: ExternalDrops,
         gpui: bool,
     ) -> Result<Self> {
         if !hwnd.is_valid() {
@@ -289,13 +335,15 @@ impl DropTargetRegistration {
         }
         let ole = OleStaGuard::init()?;
         let (tx, rx) = async_channel::bounded(cap.max(32));
+        let move_on_drop = Arc::new(AtomicBool::new(false));
         let target: IDropTarget = DropTarget {
             hwnd,
             def,
             tx,
             has_files: AtomicBool::new(false),
-            desktop,
-            external: AtomicBool::new(false),
+            external,
+            move_on_drop: Arc::clone(&move_on_drop),
+            protected: AtomicBool::new(false),
         }
         .into();
         let register = || unsafe { RegisterDragDrop(hwnd.as_hwnd(), &target) };
@@ -316,6 +364,7 @@ impl DropTargetRegistration {
             _ole: ole,
             rx,
             target,
+            move_on_drop,
             owned: !gpui,
         })
     }
@@ -334,33 +383,48 @@ impl DropTargetRegistration {
             drawer,
             movable: true,
         };
-        source::with_origin(origin, || self.probe_drop(paths))
+        source::with_origin(origin, || {
+            self.probe_drop(paths, DropEffect::None, DropEffect::Move)
+        })
     }
-    pub fn probe_drop(&self, paths: &[PathBuf]) -> Result<bool> {
+    /// Validate the pointer feedback throughout the drag, including modifiers,
+    /// and the final acknowledgement sent back to the source process.
+    pub fn probe_drop(
+        &self,
+        paths: &[PathBuf],
+        modifier: DropEffect,
+        expected: DropEffect,
+    ) -> Result<bool> {
         let data = file_data_object(paths)?;
-        let mut effects = DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK;
+        let all = DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK;
+        let keys = match modifier {
+            DropEffect::None => MODIFIERKEYS_FLAGS(0),
+            DropEffect::Move => MK_SHIFT,
+            DropEffect::Copy => MK_CONTROL,
+            DropEffect::Link => MODIFIERKEYS_FLAGS(MK_ALT),
+        };
         let pt = POINTL::default();
+        let mut effects = all;
         unsafe {
             win_ok(
                 "DragEnter",
-                self.target
-                    .DragEnter(&data, Default::default(), pt, &mut effects),
+                self.target.DragEnter(&data, keys, pt, &mut effects),
             )?;
+            let mut correct = effects == expected.to_ole();
             for _ in 0..64 {
-                effects = DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK;
-                win_ok(
-                    "DragOver",
-                    self.target.DragOver(Default::default(), pt, &mut effects),
-                )?;
+                effects = all;
+                win_ok("DragOver", self.target.DragOver(keys, pt, &mut effects))?;
+                correct &= effects == expected.to_ole();
             }
-            effects = DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK;
-            win_ok(
-                "Drop",
-                self.target
-                    .Drop(&data, Default::default(), pt, &mut effects),
-            )?;
+            effects = all;
+            win_ok("Drop", self.target.Drop(&data, keys, pt, &mut effects))?;
+            let ack = if expected == DropEffect::Move && source::current().is_none() {
+                DROPEFFECT_COPY
+            } else {
+                expected.to_ole()
+            };
+            Ok(correct && effects == ack && effects != DROPEFFECT_NONE)
         }
-        Ok(effects != DROPEFFECT_NONE)
     }
 }
 fn file_data_object(paths: &[PathBuf]) -> Result<IDataObject> {
@@ -583,6 +647,34 @@ impl Drop for TransitionBridgeOverlay {
 mod tests {
     use super::*;
     use windows::core::HRESULT;
+
+    #[test]
+    fn copying_never_moves_when_the_source_withholds_copy_or_link() {
+        let no_keys = MODIFIERKEYS_FLAGS(0);
+        for flags in 0..8 {
+            let offered = DROPEFFECT(flags);
+            for (keys, default) in [
+                (no_keys, DropEffect::Copy),
+                (MK_CONTROL, DropEffect::Move),
+                (MK_SHIFT | MK_CONTROL, DropEffect::Move),
+                (MODIFIERKEYS_FLAGS(MK_ALT), DropEffect::Move),
+                (MK_SHIFT, DropEffect::Link),
+            ] {
+                let actual = negotiate_drop_effect(offered, keys, default);
+                assert_ne!(actual, DropEffect::Move);
+                assert_eq!(actual.to_ole().0 & !flags, 0);
+            }
+        }
+        let both = DROPEFFECT_MOVE | DROPEFFECT_COPY;
+        assert_eq!(
+            negotiate_drop_effect(both, MK_SHIFT, DropEffect::Copy),
+            DropEffect::Move
+        );
+        assert_eq!(
+            negotiate_drop_effect(DROPEFFECT_COPY, no_keys, DropEffect::Move),
+            DropEffect::Copy
+        );
+    }
 
     #[test]
     fn drop_effect_z_order_and_bridge_smoke() {

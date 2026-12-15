@@ -384,6 +384,7 @@ fn grid_dock_layout_placement_and_engines() {
         organizer_name: n.into(),
         target_directory: format!(r"C:\TP\{n}"),
         rules: vec![AOR::create_preset(p, AOS::Desktop)],
+        move_originals: None,
     };
     let plan = AOR::evaluate_plan(
         &[cand("Spec.pdf", ".pdf", 5), cand("Setup.exe", ".exe", 1)],

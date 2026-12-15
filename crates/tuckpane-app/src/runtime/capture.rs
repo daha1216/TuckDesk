@@ -2,6 +2,7 @@
 use super::*;
 
 mod activation;
+mod auto;
 mod persistence;
 mod search;
 mod transfer;
@@ -215,6 +216,11 @@ async fn run_screenshot_sweep(
     cx: &mut AsyncApp,
 ) {
     sleep_ms(1400, cx).await;
+    if std::env::var_os("TUCKDESK_PROBE_AUTO").is_some() {
+        auto::probe(rt, dir, cx).await;
+        let _ = rt.update(cx, |rt, cx| rt.quit(cx));
+        return;
+    }
     if let Some(cycles) = probe_cycles("TUCKDESK_PROBE_DISPLAYS") {
         transitions::probe_displays(rt, dir, cycles, cx).await;
         let _ = rt.update(cx, |rt, cx| rt.quit(cx));

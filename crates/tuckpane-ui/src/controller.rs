@@ -10,6 +10,7 @@ mod creation;
 mod folders;
 mod launch;
 mod organize;
+pub(crate) use organize::{OrganizeDraft, OrganizePreview};
 mod persistence;
 mod station;
 mod tabs;
@@ -182,6 +183,7 @@ pub enum AppEvent {
     MonitorBackdropsUpdated,
 
     QuickHideChanged(bool),
+    TransferChanged,
     StatusMessage(String),
     UpdateStateChanged,
 }
@@ -754,8 +756,6 @@ impl AppController {
             let n = err_str(s.snapshot_store.import_from_file(src))?;
             cx.emit(Ev::StateChanged); cx.notify(); Ok(n)
         };
-        preview_auto_organize(cx: &mut Context<Self>)
-            -> Vec<AutoOrganizePlannedMove> : |s| { let p = s.compute_auto_organize_plan(); cx.notify(); p };
         cancel_update(cx: &mut Context<Self>) -> () : |s| {
             s.rt.update_state.prepared=None;
             if let Some(tok) = s.rt.update_cancel_token.take() {
@@ -950,7 +950,7 @@ impl AppController {
                             let _ = repair_moved_shortcut_if_needed(Some(dst), orig);
                             s.file_moved(dst, orig, cx);
                         }
-                        s.rt.schedule.ignored.insert(change.original_key());
+                        s.rt.schedule.ignore(change.original_path());
                         rep.restored += 1;
                     }
                     Ok(false) => rep.skipped += 1,

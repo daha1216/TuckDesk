@@ -33,6 +33,23 @@ impl FileIdentity {
     pub fn read(path: &Path) -> io::Result<Self> {
         Self::from_file(&open(path, false)?)
     }
+    /// A metadata-only open can succeed even when the writer denies all sharing.
+    /// Request data access without reading bytes, so in-flight downloads wait.
+    pub fn read_for_organize(path: &Path) -> io::Result<Self> {
+        use std::os::windows::fs::MetadataExt;
+        let file = OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES.0 | FILE_READ_DATA.0)
+            .share_mode(FILE_SHARE_READ.0)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+            .open(path)?;
+        if file.metadata()?.file_attributes() & (FILE_ATTRIBUTE_HIDDEN.0 | FILE_ATTRIBUTE_SYSTEM.0)
+            != 0
+        {
+            return Err(io::Error::other("protected file"));
+        }
+        Self::from_file(&file)
+    }
+
     /// Include the identity of a directory for rename/undo only. The deletion
     /// path still accepts regular files exclusively and never follows a link.
     pub fn read_for_move(path: &Path) -> io::Result<Self> {

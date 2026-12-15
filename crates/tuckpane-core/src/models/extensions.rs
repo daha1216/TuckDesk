@@ -7,6 +7,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use uuid::Uuid;
 
+/// A change of source never grants permission to move files from the new location.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase", deny_unknown_fields)]
+pub struct OrganizeTransfer {
+    pub source_directory: std::path::PathBuf,
+    pub move_originals: bool,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase", default, deny_unknown_fields)]
 pub struct LocalExtensions {
@@ -15,6 +23,11 @@ pub struct LocalExtensions {
     /// No v16 rule opts into the background scheduler without explicit consent.
     pub scheduled_drawers: BTreeSet<Uuid>,
     pub custom_sources: BTreeMap<Uuid, std::path::PathBuf>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub organize_transfers: BTreeMap<Uuid, OrganizeTransfer>,
+    /// Windows file drops onto an ordinary drawer. Other imports have their own rules.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub move_on_drop: bool,
     pub restored_dock_ids: BTreeSet<Uuid>,
     /// Most recent successful destinations, never the selected file paths.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -71,6 +84,50 @@ fn item_groups_survive_sidecar_roundtrip_without_changing_v16() {
         loaded.extensions.item_groups,
         BTreeMap::from([(host, group)])
     );
+}
+
+#[test]
+fn transfer_choice_round_trips_outside_v16_and_old_records_default_to_no_override() {
+    let mut state = AppStateV2::default();
+    let id = Uuid::new_v4();
+    state.organizers.push(super::OrganizerDefinition {
+        id,
+        auto_organize_rules: vec![super::AutoOrganizeRule::default()],
+        ..Default::default()
+    });
+    let v16 = serde_json::to_vec(&state).unwrap();
+    let legacy = ExtensionRecord::encode(&state, &v16).unwrap();
+    assert!(!String::from_utf8_lossy(&legacy).contains("OrganizeTransfers"));
+    let old: ExtensionRecord = serde_json::from_slice(&legacy).unwrap();
+    assert!(old.extensions.organize_transfers.is_empty());
+    assert!(!old.extensions.move_on_drop);
+    assert!(!String::from_utf8_lossy(&legacy).contains("MoveOnDrop"));
+    state.extensions.move_on_drop = true;
+    let policy = OrganizeTransfer {
+        source_directory: std::env::temp_dir(),
+        move_originals: true,
+    };
+    state
+        .extensions
+        .organize_transfers
+        .insert(id, policy.clone());
+    state
+        .extensions
+        .organize_transfers
+        .insert(Uuid::new_v4(), policy.clone());
+    state.extensions.scheduled_drawers.insert(id);
+    assert_eq!(serde_json::to_vec(&state).unwrap(), v16);
+    let bytes = ExtensionRecord::encode(&state, &v16).unwrap();
+    let mut decoded: AppStateV2 = serde_json::from_slice(&v16).unwrap();
+    serde_json::from_slice::<ExtensionRecord>(&bytes)
+        .unwrap()
+        .apply(&mut decoded);
+    assert_eq!(
+        decoded.extensions.organize_transfers,
+        BTreeMap::from([(id, policy)])
+    );
+    assert!(decoded.extensions.scheduled_drawers.contains(&id));
+    assert!(decoded.extensions.move_on_drop);
 }
 
 fn normalize_radii(values: [f64; 4]) -> [f64; 4] {
@@ -133,6 +190,16 @@ impl ExtensionRecord {
         ext.restored_dock_ids = std::mem::take(&mut state.extensions.restored_dock_ids);
         ext.recent_drawers
             .retain(|id| state.is_active_organizer(*id));
+        let has_rule = |id: &Uuid| {
+            state
+                .organizers
+                .iter()
+                .any(|o| o.id == *id && !o.auto_organize_rules.is_empty())
+        };
+        ext.scheduled_drawers.retain(has_rule);
+        ext.custom_sources.retain(|id, _| has_rule(id));
+        ext.organize_transfers
+            .retain(|id, policy| has_rule(id) && policy.source_directory.is_absolute());
         let mut grouped = BTreeSet::new();
         ext.tab_groups.retain(|_, ids| {
             ids.retain(|id| {

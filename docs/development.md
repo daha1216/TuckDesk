@@ -55,10 +55,13 @@ cargo run --release -p tuckpane-app -- --sandbox-demo --theme dark --capture-con
 
 ## 验证 Windows 交互
 
-在有桌面的 Windows 会话运行以下命令。`-Destination` 需要是新目录。每次运行使用独立的示例数据，原始 CSV、截图和日志保存在该目录。单次运行测试开合反向、同窗切换、列表拖动与取消、OLE 接收、跨抽屉移动与撤销、双击、防重复提交、失败重试和退出时保存。双击正常分支只打开指回当前程序 `--smoke-check` 的示例快捷方式。失败分支有意模拟一次慢响应和一次保存失败。
+在有桌面的 Windows 会话运行以下命令。`-Destination` 需要是新目录。每次运行使用独立的示例数据，原始 CSV、截图和日志保存在该目录。单次运行测试开合反向、同窗切换、列表拖动与取消、Windows OLE 拖放（同窗切换复制和移动、读回已保存的偏好、Ctrl / Shift / Alt、程序保护、中转站、跨抽屉移动和撤销）、双击、防重复提交、失败重试和退出时保存。双击正常分支只打开指回当前程序 `--smoke-check` 的示例快捷方式。失败分支有意模拟一次慢响应和一次保存失败。
 
 ```powershell
 ./packaging/Verify-Interactions.ps1 -Executable ./dist/TuckDesk/TuckDesk.exe -Destination ./shots-windows -Cycles 2
+./packaging/Verify-AutoOrganize.ps1 -Executable ./dist/TuckDesk/TuckDesk.exe -Destination ./shots-auto
 ```
+
+自动收纳验证使用隔离的下载目录和自选目录，调用设置页的预览、保存、立即整理、暂停和撤销操作。脚本会核对文件内容、快捷方式目标和保存的规则，并实际等待后台任务运行。测试中途改写一个文件，确保稳定时间重新计满 30 秒。检查结果保存在 `shots/auto.csv`。
 
 `-Cycles 100` 可增加开合与重排次数。每轮包含双向标签切换。程序内计时来自视图状态、窗口回读和系统调用回执，无法替代显示器光学延迟或实体鼠标跨屏测试。`vendor/gpui-fast-windows` 包含针对窗口释放和系统字体重复扫描的局部修复，改动和来源见[后端修改说明](../vendor/gpui-fast-windows/TUCKDESK.md)。

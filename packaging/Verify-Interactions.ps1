@@ -24,6 +24,7 @@ $envOverrides = @{
     TUCKDESK_PROBE_CREATE = 1
     TUCKDESK_PROBE_SAVE = 1
     TUCKDESK_PROBE_QUIT = 1
+    TUCKDESK_PROBE_AUTO = $null
     TUCKDESK_PROBE_DROP = 1
     TUCKDESK_PROBE_OPEN = 1
     TUCKDESK_PROBE_SEARCH = $null
@@ -65,7 +66,10 @@ function Read-TestReport([string]$Name, [int]$Count, [string[]]$Required = @()) 
 $null = Read-TestReport 'creation' 6 @('ok')
 $null = Read-TestReport 'save' 4 @('ok')
 $null = Read-TestReport 'targets' 4 @('hwnd_valid','drop_target_registered')
-$null = Read-TestReport 'drop' 4 @('accepted','saved','original_correct')
+$drops = Read-TestReport 'drop' 11 @('accepted','saved','original_correct')
+if (($drops.target -join ',') -cne 'drawer,station,drawer-to-drawer,undo,external-copy.txt,shift-move.txt,external-move.txt,ctrl-copy.txt,alt-link.txt,program.msi,copy-again.txt') {
+    throw 'Unexpected file drop cases'
+}
 $null = Read-TestReport 'tabs' (2 * $Cycles) @('same_hwnd','same_view','correct_content')
 $null = Read-TestReport 'reorder' $Cycles @('projected','reordered','esc_projected','cancelled','late_release_ignored')
 $launch = Read-TestReport 'launch' 5 @('selected','stayed_open')

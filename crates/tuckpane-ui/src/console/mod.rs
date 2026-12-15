@@ -237,6 +237,9 @@ impl ConsoleWindowView {
                         .update(cx, |p, cx| p.sync_from_controller(w, cx));
                 }
                 AppEvent::AppearanceChanged(p) => this.retarget_appearance(*p, w, cx),
+                AppEvent::TransferChanged => this
+                    .system_page
+                    .update(cx, |page, cx| page.transfer_changed(cx)),
 
                 AppEvent::SaveStatusChanged
                 | AppEvent::WindowAvailabilityChanged

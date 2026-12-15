@@ -7,7 +7,8 @@ use tuckpane_win32::shell_ops::ShellFileOpOutcome;
 
 #[derive(Clone, Copy)]
 enum Origin {
-    External,
+    FileDrop,
+    PickerOrPaste,
     Drawer(Uuid),
     ExplorerMenu { focus: bool },
 }
@@ -21,6 +22,12 @@ struct DropBatch {
 }
 
 impl AppController {
+    pub fn set_move_on_drop(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.state.extensions.move_on_drop != enabled {
+            self.mutate_state(cx, |s| s.extensions.move_on_drop = enabled);
+        }
+    }
+
     /// Only a file directly inside its managed drawer can be moved by a
     /// drawer-to-drawer gesture. Mapping, search and station paths stay external.
     pub fn can_drag_move(&self, source: Uuid, paths: &[PathBuf]) -> bool {
@@ -49,7 +56,7 @@ impl AppController {
     ) -> Res<()> {
         self.enqueue_import(
             target,
-            source.map_or(Origin::External, Origin::Drawer),
+            source.map_or(Origin::FileDrop, Origin::Drawer),
             paths,
             effect,
             cx,
@@ -84,7 +91,7 @@ impl AppController {
         } else {
             DropEffect::Move
         };
-        self.enqueue_import(target, Origin::External, paths, effect, cx)
+        self.enqueue_import(target, Origin::PickerOrPaste, paths, effect, cx)
     }
 
     fn enqueue_import(
@@ -118,7 +125,7 @@ impl AppController {
                 let action = if effect == DropEffect::Copy {
                     DropEffect::Copy
                 } else if effect == DropEffect::Link
-                    || (!internal && !desktop)
+                    || (!matches!(origin, Origin::FileDrop) && !internal && !desktop)
                     || DropValidator::is_executable_extension(&p)
                 {
                     DropEffect::Link
@@ -246,7 +253,7 @@ mod tests {
         fs::write(&path, b"paper").unwrap();
         let plan = DropBatch {
             target: Uuid::new_v4(),
-            origin: Origin::External,
+            origin: Origin::PickerOrPaste,
             dest: dest.clone(),
             paths: vec![
                 (path.clone(), DropEffect::Copy),

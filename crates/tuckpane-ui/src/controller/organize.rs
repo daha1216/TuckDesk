@@ -1,5 +1,10 @@
 use super::*;
 mod drag;
+mod rules;
+mod shortcuts;
+pub(crate) use rules::{ObservedMove, OrganizeDraft, OrganizePreview};
+use rules::{Scope, scan};
+use shortcuts::ShortcutIndex;
 use std::time::Instant;
 use tuckpane_win32::organized_file::FileIdentity;
 
@@ -25,8 +30,8 @@ impl RecordedChange {
         }
     }
 
-    pub(super) fn original_key(&self) -> String {
-        self.entry.original_path.to_lowercase()
+    pub(super) fn original_path(&self) -> &str {
+        &self.entry.original_path
     }
 
     pub(super) fn moved_pair(&self) -> Option<(&Path, &Path)> {
@@ -63,29 +68,6 @@ impl RecordedChange {
     }
 }
 
-fn shortcut_destination(src: &Path, directory: &Path) -> Option<PathBuf> {
-    use tuckpane_core::engine::normalize_match_path;
-    let file = src.file_name()?.to_str()?;
-    let destination = directory.join(format!("{file}.lnk"));
-    if destination.try_exists().unwrap_or(true) {
-        return None;
-    }
-    // Old releases omitted the source extension. Only a matching target should
-    // suppress the new link: report.pdf and report.doc can both be referenced.
-    let old = directory.join(format!("{}.lnk", src.file_stem()?.to_str()?));
-    if old != destination
-        && old.is_file()
-        && let Ok(link) = inspect_link(&old)
-        && tuckpane_core::models::same_path_str(
-            &normalize_match_path(&link.expanded_target_path),
-            &normalize_match_path(&path_str(src)),
-        )
-    {
-        return None;
-    }
-    Some(destination)
-}
-
 fn publish_shortcut(src: &Path, dst: &Path) -> Res<()> {
     // IPersistFile::Save can overwrite a link. Save privately and use a
     // no-replacement rename in the destination directory for publication.
@@ -106,47 +88,76 @@ fn publish_shortcut(src: &Path, dst: &Path) -> Res<()> {
     result
 }
 
-fn protected_attributes(entry: &fs::DirEntry) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        !entry
-            .metadata()
-            .is_ok_and(|m| m.file_attributes() & (0x2 | 0x4 | 0x400) == 0)
-    }
-    #[cfg(not(windows))]
-    {
-        entry.file_name().to_string_lossy().starts_with('.')
-    }
-}
-
 #[derive(Default)]
 pub(super) struct Schedule {
-    pending: HashMap<String, (Uuid, u64, SystemTime, Instant)>,
-    pub(super) ignored: HashSet<String>,
+    shortcuts: shortcuts::Targets,
+    pending: HashMap<String, (ObservedMove, Instant)>,
+    ignored: HashMap<String, FileIdentity>,
+    revision: u64,
     busy: bool,
     transfer: Option<Arc<AtomicBool>>,
     quit_after_transfer: bool,
     summary: Option<String>,
 }
 
+impl Schedule {
+    fn reset_drawer(&mut self, id: Uuid) {
+        self.shortcuts.clear();
+        self.revision = self.revision.wrapping_add(1);
+        self.pending
+            .retain(|_, (entry, _)| entry.plan.target_organizer_id != id);
+    }
+
+    // An undo or cancellation excludes this version of the file. A new
+    // download under the same name is eligible after its own settling period.
+    pub(super) fn ignore(&mut self, path: &str) {
+        if let Ok(identity) = FileIdentity::read(Path::new(path)) {
+            self.ignored
+                .insert(normalize_lookup_key(Path::new(path)), identity);
+        }
+    }
+
+    fn ready(&mut self, items: Vec<ObservedMove>, now: Instant) -> Vec<ObservedMove> {
+        let mut old = std::mem::take(&mut self.pending);
+        let mut ready = Vec::new();
+        for item in items {
+            let key = normalize_lookup_key(Path::new(&item.plan.source_path));
+            if self.ignored.get(&key) == Some(&item.identity) {
+                continue;
+            }
+            self.ignored.remove(&key);
+            let first = old
+                .remove(&key)
+                .filter(|(prev, _)| *prev == item)
+                .map_or(now, |(_, t)| t);
+            if now.duration_since(first) >= Duration::from_secs(30) {
+                ready.push(item);
+            } else {
+                self.pending.insert(key, (item, first));
+            }
+        }
+        ready
+    }
+}
+
 fn collect_auto_organize_candidates(
     dir: &Path,
     source: AutoOrganizeSource,
     out: &mut Vec<AutoOrganizeCandidate>,
-) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
+) -> std::io::Result<()> {
+    let entries = fs::read_dir(dir)?;
     for entry in entries.flatten() {
-        if !entry.file_type().is_ok_and(|t| t.is_file()) {
+        use std::os::windows::fs::MetadataExt;
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
             continue;
         }
         let path = entry.path();
-        let modified = entry
-            .metadata()
+        let modified = meta
+            .modified()
             .ok()
-            .and_then(|m| m.modified().ok())
             .and_then(system_time_to_utc)
             .unwrap_or_else(Utc::now);
         out.push(AutoOrganizeCandidate {
@@ -154,12 +165,13 @@ fn collect_auto_organize_candidates(
             full_path: path_str(&path),
             file_name: entry.file_name().to_string_lossy().into_owned(),
             extension: dotted_ext(&path),
-            is_directory: path.is_dir(),
-            is_hidden_or_system: protected_attributes(&entry),
-            is_reparse_point: unsafe_reparse(&path),
+            is_directory: false,
+            is_hidden_or_system: meta.file_attributes() & (0x2 | 0x4) != 0,
+            is_reparse_point: meta.file_attributes() & 0x400 != 0,
             last_write_utc: modified,
         });
     }
+    Ok(())
 }
 #[derive(Default)]
 struct TransferResult {
@@ -175,17 +187,14 @@ struct TransferResult {
 
 // This worker owns the ordered plan. Cancellation never interrupts a file
 // operation, so every completed item can still be undone as one batch.
-fn transfer_files(
-    plan: Vec<AutoOrganizePlannedMove>,
-    mut cancelled: impl FnMut() -> bool,
-) -> TransferResult {
+fn transfer_files(plan: Vec<ObservedMove>, mut cancelled: impl FnMut() -> bool) -> TransferResult {
     let mut out = TransferResult::default();
+    let mut shortcuts = ShortcutIndex::default();
     let mut items = plan.into_iter();
-    while let Some(pl) = items.next() {
+    while let Some(ObservedMove { plan: pl, identity }) = items.next() {
         if cancelled() {
-            out.unstarted.push(pl.source_path.to_lowercase());
-            out.unstarted
-                .extend(items.map(|p| p.source_path.to_lowercase()));
+            out.unstarted.push(pl.source_path);
+            out.unstarted.extend(items.map(|p| p.plan.source_path));
             break;
         }
         let src = Path::new(&pl.source_path);
@@ -194,15 +203,28 @@ fn transfer_files(
             out.report.failed += 1;
             continue;
         };
-        if !src.is_file() || FileIdentity::read(src).is_err() || !dir.is_dir() {
+        if FileIdentity::read_for_organize(src).ok() != Some(identity)
+            || !dir.is_dir()
+            || unsafe_reparse(dir)
+            || src.parent().is_none_or(unsafe_reparse)
+            || (!pl.creates_shortcut && DropValidator::is_executable_extension(src))
+        {
             out.report.failed += 1;
             continue;
         }
         let dst = if pl.creates_shortcut {
-            let Some(dst) = shortcut_destination(src, dir) else {
+            let Some(dst) = shortcuts.destination(src, dir) else {
                 continue;
             };
-            if publish_shortcut(src, &dst).is_err() {
+            let created = if path_ext(src).eq_ignore_ascii_case("lnk") {
+                // Preserve existing arguments, working directory and custom icons.
+                err_str(tuckpane_win32::organized_file::copy_file_without_replace(
+                    src, &dst,
+                ))
+            } else {
+                publish_shortcut(src, &dst)
+            };
+            if created.is_err() {
                 out.report.failed += 1;
                 continue;
             }
@@ -250,16 +272,6 @@ impl AppController {
         self.rt.schedule.summary.as_deref()
     }
 
-    pub fn organize_selection(
-        &mut self,
-        selected: &[AutoOrganizePlannedMove],
-        cx: &mut Context<Self>,
-    ) -> Res<()> {
-        let mut plan = self.compute_auto_organize_plan();
-        plan.retain(|i| selected.contains(i));
-        self.execute_plan(plan, cx)
-    }
-
     pub(super) fn ensure_can_organize(&self) -> Res<()> {
         self.ensure_writable()?;
         if self.rt.backup_busy {
@@ -274,11 +286,7 @@ impl AppController {
         Ok(())
     }
 
-    fn execute_plan(
-        &mut self,
-        plan: Vec<AutoOrganizePlannedMove>,
-        cx: &mut Context<Self>,
-    ) -> Res<()> {
+    fn execute_plan(&mut self, plan: Vec<ObservedMove>, cx: &mut Context<Self>) -> Res<()> {
         self.ensure_can_organize()?;
         if plan.is_empty() {
             return Err(self.i18n.get("AutoOrganizePreviewEmpty").into());
@@ -296,6 +304,7 @@ impl AppController {
     ) {
         let token = Arc::new(AtomicBool::new(false));
         self.rt.schedule.transfer = Some(token.clone());
+        cx.emit(Ev::TransferChanged);
         self.rt.schedule.summary = None;
         self.route(Req::RefreshTray);
         cx.notify();
@@ -315,7 +324,9 @@ impl AppController {
         let remaining = result.unstarted.len();
         let stopped = remaining > 0;
         if result.drop_target.is_none() {
-            self.rt.schedule.ignored.extend(result.unstarted);
+            for path in &result.unstarted {
+                self.rt.schedule.ignore(path);
+            }
         }
         let completed = result.done.len();
         let mut undo = Vec::new();
@@ -390,6 +401,7 @@ impl AppController {
             self.set_toast(msg.clone(), cx);
         }
         self.rt.schedule.summary = Some(msg.clone());
+        cx.emit(Ev::TransferChanged);
         if let Some(id) = result.drop_target {
             cx.emit(Ev::OrganizerMessage(id, msg));
         } else {
@@ -404,7 +416,7 @@ impl AppController {
 
     pub(crate) fn suggest_desktop(dir: &Path) -> Vec<(&'static str, Vec<String>)> {
         let mut items = vec![];
-        collect_auto_organize_candidates(dir, AutoOrganizeSource::Desktop, &mut items);
+        let _ = collect_auto_organize_candidates(dir, AutoOrganizeSource::Desktop, &mut items);
         let now = Utc::now();
         [
             "documents",
@@ -458,10 +470,10 @@ impl AppController {
         chosen: HashSet<String>,
         cx: &mut Context<Self>,
     ) -> Res<()> {
-        let plan = self
-            .compute_auto_organize_plan()
+        let plan = scan(&self.paths, &self.state, Scope::Initial)?
+            .items
             .into_iter()
-            .filter(|item| chosen.contains(&item.source_path))
+            .filter(|item| chosen.contains(&item.plan.source_path))
             .collect();
         self.execute_plan(plan, cx)
     }
@@ -477,91 +489,50 @@ impl AppController {
             && !self.is_state_write_protected()
     }
 
-    pub fn schedule_organizing(&mut self, id: Uuid, enabled: bool, cx: &mut Context<Self>) {
-        self.mutate_state(cx, |s| {
-            if enabled {
-                s.extensions.scheduled_drawers.insert(id);
-            } else {
-                s.extensions.scheduled_drawers.remove(&id);
-            }
-        });
-        self.rt.schedule.pending.clear();
-    }
-
-    pub(super) fn compute_auto_organize_plan(&self) -> Vec<AutoOrganizePlannedMove> {
-        plan_for(&self.paths, &self.state)
-    }
-
     pub fn tick_organizing(&mut self, cx: &mut Context<Self>) {
         if self.state.extensions.scheduled_drawers.is_empty()
             || self.rt.schedule.busy
             || self.rt.backup_busy
-            || self.paths.is_test_mode
+            || (self.paths.is_test_mode && std::env::var_os("TUCKDESK_PROBE_AUTO").is_none())
             || self.is_interaction_busy()
             || self.is_state_write_protected()
+            || self.save_error().is_some()
         {
             return;
         }
         let state = self.state.clone();
         let paths = self.paths.clone();
+        let revision = self.rt.schedule.revision;
         self.rt.schedule.busy = true;
+        let mut links =
+            ShortcutIndex::with_previous(std::mem::take(&mut self.rt.schedule.shortcuts));
         cx.spawn(async move |this, cx| {
-            let result = cx
+            let (result, old, known) = cx
                 .background_executor()
                 .spawn(async move {
-                    let mut items = vec![];
-                    for item in plan_for(&paths, &state) {
-                        if !state
-                            .extensions
-                            .scheduled_drawers
-                            .contains(&item.target_organizer_id)
-                        {
-                            continue;
-                        }
-                        if let Ok(m) = fs::metadata(&item.source_path)
-                            && m.is_file()
-                            && let Ok(t) = m.modified()
-                        {
-                            items.push((item, m.len(), t));
-                        }
-                    }
-                    (items, state)
+                    let result =
+                        rules::scan_with_links(&paths, &state, Scope::Scheduled, &mut links);
+                    (result, state, links.known)
                 })
                 .await;
             let _ = this.update(cx, |ctrl, cx| {
                 ctrl.rt.schedule.busy = false;
-                let (items, old) = result;
                 if ctrl.is_interaction_busy()
                     || ctrl.rt.backup_busy
+                    || ctrl.save_error().is_some()
+                    || ctrl.rt.schedule.revision != revision
                     || ctrl.state.organizers != old.organizers
                     || ctrl.state.extensions.scheduled_drawers != old.extensions.scheduled_drawers
                     || ctrl.state.extensions.custom_sources != old.extensions.custom_sources
+                    || ctrl.state.extensions.organize_transfers != old.extensions.organize_transfers
                 {
                     return;
                 }
-                let schedule = &mut ctrl.rt.schedule;
-                let mut old = std::mem::take(&mut schedule.pending);
-                let mut ready = Vec::new();
-                let now = Instant::now();
-                for (item, len, changed) in items {
-                    let key = item.source_path.to_lowercase();
-                    if schedule.ignored.contains(&key) {
-                        continue;
-                    }
-                    let first = old
-                        .remove(&key)
-                        .filter(|&(id, n, t, _)| {
-                            id == item.target_organizer_id && n == len && t == changed
-                        })
-                        .map_or(now, |v| v.3);
-                    if now.duration_since(first) >= Duration::from_secs(30) {
-                        ready.push(item);
-                    } else {
-                        schedule
-                            .pending
-                            .insert(key, (item.target_organizer_id, len, changed, first));
-                    }
-                }
+                let Ok(preview) = result else {
+                    return;
+                };
+                ctrl.rt.schedule.shortcuts = known;
+                let ready = ctrl.rt.schedule.ready(preview.items, Instant::now());
                 if !ready.is_empty() {
                     let _ = ctrl.execute_plan(ready, cx);
                 }
@@ -571,81 +542,13 @@ impl AppController {
     }
 }
 
-fn plan_for(paths: &AppPaths, state: &AppStateV2) -> Vec<AutoOrganizePlannedMove> {
-    // A custom directory uses download semantics but is never persisted as a new
-    // enum discriminant in the compatibility document.
-    let downloads = (!paths.is_test_mode).then(dirs::download_dir).flatten();
-    let mut by_source: BTreeMap<PathBuf, Vec<AutoOrganizeTarget>> = BTreeMap::new();
-    for org in &state.organizers {
-        if org.placement_mode == Pm::Station || !state.is_active_organizer(org.id) {
-            continue;
-        }
-        let Ok(target) = paths.resolve_organizer_storage_path(org) else {
-            continue;
-        };
-        for rule in org.auto_organize_rules.iter().filter(|r| r.enabled) {
-            let src = if let Some(dir) = state.extensions.custom_sources.get(&org.id) {
-                dir
-            } else if rule.source == AutoOrganizeSource::Desktop {
-                &paths.desktop_root
-            } else if let Some(dir) = &downloads {
-                dir
-            } else {
-                continue;
-            };
-            if !src.is_absolute() || paths_overlap(src, &target) {
-                continue;
-            }
-            let list = by_source.entry(src.clone()).or_default();
-            let mut rule = rule.clone();
-            rule.source = if src == &paths.desktop_root {
-                AutoOrganizeSource::Desktop
-            } else {
-                AutoOrganizeSource::Downloads
-            };
-            if let Some(t) = list.iter_mut().find(|t| t.organizer_id == org.id) {
-                t.rules.push(rule);
-            } else {
-                list.push(AutoOrganizeTarget {
-                    organizer_id: org.id,
-                    organizer_name: org.name.clone(),
-                    target_directory: path_str(&target),
-                    rules: vec![rule],
-                });
-            }
-        }
-    }
-    let mut plan = vec![];
-    for (dir, targets) in by_source {
-        let mut candidates = vec![];
-        let src = if dir == paths.desktop_root {
-            AutoOrganizeSource::Desktop
-        } else {
-            AutoOrganizeSource::Downloads
-        };
-        collect_auto_organize_candidates(&dir, src, &mut candidates);
-        plan.extend(AutoOrganizeRules::evaluate_plan(
-            &candidates,
-            &targets,
-            Utc::now(),
-        ));
-    }
-    plan.retain(|pl| {
-        if !pl.creates_shortcut {
-            return true;
-        }
-        shortcut_destination(Path::new(&pl.source_path), Path::new(&pl.target_directory)).is_some()
-    });
-    plan
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    struct Fixture(PathBuf);
+    pub(super) struct Fixture(pub(super) PathBuf);
     impl Fixture {
-        fn new() -> Self {
+        pub(super) fn new() -> Self {
             let root = std::env::var_os("TUCKPANE_TEST_ROOT")
                 .map(PathBuf::from)
                 .unwrap_or_else(std::env::temp_dir)
@@ -668,13 +571,14 @@ mod tests {
         let make = |name: &str| {
             let src = root.0.join(name);
             fs::write(&src, b"new").unwrap();
-            AutoOrganizePlannedMove {
+            ObservedMove::observe(AutoOrganizePlannedMove {
                 source_path: path_str(&src),
                 target_organizer_id: Uuid::new_v4(),
                 target_organizer_name: "drawer".into(),
                 target_directory: path_str(&target),
                 creates_shortcut: false,
-            }
+            })
+            .unwrap()
         };
         let plan = vec![make("a.txt"), make("b.txt")];
         let mut n = 0;
@@ -701,16 +605,27 @@ mod tests {
         let doc = tmp.0.join("report.doc");
         fs::write(&pdf, b"pdf").unwrap();
         fs::write(&doc, b"doc").unwrap();
-        let a = shortcut_destination(&pdf, &target).unwrap();
-        let b = shortcut_destination(&doc, &target).unwrap();
+        let a = ShortcutIndex::default().destination(&pdf, &target).unwrap();
+        let b = ShortcutIndex::default().destination(&doc, &target).unwrap();
         assert_ne!(a, b);
         let legacy = target.join("report.lnk");
         create_shortcut(&legacy, &pdf, None, None, None, 0).unwrap();
         let original = fs::read(&legacy).unwrap();
-        assert!(shortcut_destination(&pdf, &target).is_none());
-        assert_eq!(shortcut_destination(&doc, &target).unwrap(), b);
+        assert!(
+            ShortcutIndex::default()
+                .destination(&pdf, &target)
+                .is_none()
+        );
+        assert_eq!(
+            ShortcutIndex::default().destination(&doc, &target).unwrap(),
+            b
+        );
         publish_shortcut(&doc, &b).unwrap();
-        assert!(shortcut_destination(&doc, &target).is_none());
+        assert!(
+            ShortcutIndex::default()
+                .destination(&doc, &target)
+                .is_none()
+        );
         let link = fs::read(&b).unwrap();
         assert!(publish_shortcut(&pdf, &b).is_err());
         assert_eq!(fs::read(b).unwrap(), link);

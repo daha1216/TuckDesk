@@ -26,7 +26,7 @@ UninstallDisplayIcon={app}\TuckDesk.exe
 ChangesAssociations=yes
 CloseApplications=no
 RestartApplications=no
-VersionInfoVersion=0.2.0.8
+VersionInfoVersion=0.2.0.9
 VersionInfoProductName=TuckDesk
 VersionInfoProductTextVersion={#PackageVersion}
 [Files]

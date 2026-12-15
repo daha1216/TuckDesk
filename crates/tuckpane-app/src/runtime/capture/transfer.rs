@@ -8,7 +8,7 @@ pub(super) async fn probe_file_drop(
     cx: &mut AsyncApp,
 ) {
     use std::fmt::Write as _;
-    let Some((station, desktop, dest, initial)) = rt
+    let Some((station, desktop, dest, initial, root, original_hwnd)) = rt
         .update(cx, |rt, cx| {
             rt.fixture.as_ref()?;
             let c = rt.c.read(cx);
@@ -20,7 +20,15 @@ pub(super) async fn probe_file_drop(
             let root = std::env::var_os("TUCKPANE_TEST_ROOT").map(PathBuf::from)?;
             let dest = c.organizer_storage_path(id)?;
             let desktop = c.paths().desktop_root.clone();
-            if !c.paths().is_test_mode || !desktop.starts_with(&root) || !dest.starts_with(root) {
+            if !c.paths().is_test_mode
+                || !desktop.starts_with(&root)
+                || !dest.starts_with(&root)
+                || c.state().extensions.move_on_drop
+                || !dest
+                    .canonicalize()
+                    .ok()?
+                    .starts_with(root.canonicalize().ok()?)
+            {
                 return None;
             }
             Some((
@@ -28,6 +36,8 @@ pub(super) async fn probe_file_drop(
                 desktop,
                 dest,
                 c.state().station_items(station).len(),
+                root,
+                rt.w.orgs.get(&id)?.hwnd()?,
             ))
         })
         .ok()
@@ -48,7 +58,12 @@ pub(super) async fn probe_file_drop(
         let accepted = rt
             .update(cx, |rt, _| {
                 let reg = rt.w.orgs.get(&target)?.drop_target.as_ref()?;
-                reg.probe_drop(std::slice::from_ref(source))
+                let expected = if target == id {
+                    DropEffect::Copy
+                } else {
+                    DropEffect::Link
+                };
+                reg.probe_drop(std::slice::from_ref(source), DropEffect::None, expected)
                     .inspect_err(|e| warn!(error=%e,"file drop probe"))
                     .ok()
             })
@@ -73,7 +88,8 @@ pub(super) async fn probe_file_drop(
                 break;
             }
         }
-        let correct = !from.exists() && std::fs::read(&to).is_ok_and(|v| v == bytes);
+        let correct = std::fs::read(&from).is_ok_and(|v| v == bytes)
+            && std::fs::read(&to).is_ok_and(|v| v == bytes);
         let _ = writeln!(log, "{label},{accepted},{saved},{correct}");
     }
     let other = rt
@@ -84,7 +100,12 @@ pub(super) async fn probe_file_drop(
                 .into_iter()
                 .find(|o| o.id != id && o.placement_mode == PlaceMode::Floating)?
                 .id;
-            Some((other, c.organizer_storage_path(other)?))
+            let folder = c.organizer_storage_path(other)?;
+            folder
+                .canonicalize()
+                .ok()?
+                .starts_with(root.canonicalize().ok()?)
+                .then_some((other, folder))
         })
         .ok()
         .flatten();
@@ -124,6 +145,111 @@ pub(super) async fn probe_file_drop(
                 std::fs::read(&to).is_ok_and(|a| a == bytes)
             );
         }
+    }
+    // Use one live HWND for all cases. Exercise both defaults, their temporary
+    // overrides and the installer exception with real Shell data objects.
+    let downloads = root.join(format!("外部文件-{}", Uuid::new_v4()));
+    if std::fs::create_dir(&downloads).is_err() {
+        return;
+    }
+    use DropEffect::{Copy, Link, Move};
+    let cases = [
+        ("external-copy.txt", false, DropEffect::None, Copy),
+        ("shift-move.txt", false, Move, Move),
+        ("external-move.txt", true, DropEffect::None, Move),
+        ("ctrl-copy.txt", true, Copy, Copy),
+        ("alt-link.txt", true, Link, Link),
+        ("program.msi", true, DropEffect::None, Link),
+        ("copy-again.txt", false, DropEffect::None, Copy),
+    ];
+    let Some(store) = rt
+        .update(cx, |rt, cx| StateStore::new(rt.c.read(cx).paths().clone()))
+        .ok()
+    else {
+        return;
+    };
+    let mut previous = false;
+    for (name, move_on_drop, modifier, expected) in cases {
+        let src = downloads.join(name);
+        let dst = if expected == Link {
+            dest.join(format!("{name}.lnk"))
+        } else {
+            dest.join(name)
+        };
+        if std::fs::write(&src, bytes).is_err() || dst.exists() {
+            return;
+        }
+        let _ = rt.update(cx, |rt, cx| {
+            rt.upd(cx, |c, cx| c.set_move_on_drop(move_on_drop, cx))
+        });
+        sleep_ms(80, cx).await;
+        let accepted = rt
+            .update(cx, |rt, cx| {
+                let window = rt.w.orgs.get(&id)?;
+                if window.hwnd()? != original_hwnd
+                    || rt.c.read(cx).state().extensions.move_on_drop != move_on_drop
+                {
+                    return None;
+                }
+                window
+                    .drop_target
+                    .as_ref()?
+                    .probe_drop(std::slice::from_ref(&src), modifier, expected)
+                    .ok()
+            })
+            .ok()
+            .flatten()
+            .unwrap_or(false);
+        for _ in 0..75 {
+            sleep_ms(40, cx).await;
+            if dst.exists()
+                && rt
+                    .update(cx, |rt, cx| !rt.c.read(cx).transfer_active())
+                    .unwrap_or(false)
+            {
+                break;
+            }
+        }
+        let saved = if expected == Link {
+            tuckpane_win32::shortcut::inspect_link(&dst)
+                .ok()
+                .and_then(|l| PathBuf::from(l.expanded_target_path).canonicalize().ok())
+                .is_some_and(|p| Some(p) == src.canonicalize().ok())
+        } else {
+            std::fs::read(&dst).is_ok_and(|v| v == bytes)
+        };
+        let correct = if expected == Move {
+            !src.exists()
+        } else {
+            std::fs::read(&src).is_ok_and(|v| v == bytes)
+        };
+        let undone = saved
+            && rt
+                .update(cx, |rt, cx| {
+                    rt.upd(cx, |c, cx| c.undo_auto_organize(cx) == Ok(1))
+                })
+                .unwrap_or(false);
+        let restored = undone && !dst.exists() && std::fs::read(&src).is_ok_and(|v| v == bytes);
+        let mut persisted = move_on_drop == previous;
+        if !persisted {
+            for _ in 0..40 {
+                sleep_ms(100, cx).await;
+                if store.load().is_ok_and(|state| {
+                    state.organizers.iter().any(|o| o.id == id)
+                        && state.extensions.move_on_drop == move_on_drop
+                }) {
+                    persisted = true;
+                    break;
+                }
+            }
+        }
+        previous = move_on_drop;
+        let _ = writeln!(
+            log,
+            "{name},{accepted},{},{}",
+            saved && persisted,
+            correct && restored
+        );
     }
     let _ = std::fs::write(dir.join("drop.csv"), log);
 }

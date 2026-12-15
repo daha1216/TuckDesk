@@ -429,6 +429,19 @@ impl AppRuntime {
         })
         .detach();
     }
+    fn start_organizing_loop(&self, cx: &mut Cx<'_>) {
+        self.spawn_loop(
+            (),
+            |rt, _, cx| {
+                let enabled = rt.rd(cx, |c| !c.state().extensions.scheduled_drawers.is_empty());
+                if enabled {
+                    rt.upd(cx, |c, cx| c.tick_organizing(cx));
+                }
+                Some(Duration::from_secs(if enabled { 10 } else { 30 }))
+            },
+            cx,
+        );
+    }
     fn start_bg_services(&mut self, rrx: Rx<WindowRouteRequest>, cx: &mut Cx<'_>) {
         Self::spawn_rx(rrx, Self::handle_route, cx);
         Self::spawn_rx(self._guard.forwarded_launches(), Self::handle_forwarded, cx);
@@ -508,17 +521,7 @@ impl AppRuntime {
                 },
                 cx,
             );
-            self.spawn_loop(
-                (),
-                |rt, _, cx| {
-                    let enabled = rt.rd(cx, |c| !c.state().extensions.scheduled_drawers.is_empty());
-                    if enabled {
-                        rt.upd(cx, |c, cx| c.tick_organizing(cx));
-                    }
-                    Some(Duration::from_secs(if enabled { 10 } else { 30 }))
-                },
-                cx,
-            );
+            self.start_organizing_loop(cx);
             self.spawn_loop(
                 false,
                 |rt, armed, cx| {
@@ -750,6 +753,10 @@ impl AppRuntime {
                         self.sync_desktop_reconciler(cx);
                     }
                     if matches!(ev, AppEvent::StateChanged) {
+                        let move_on_drop = self.c.read(cx).state().extensions.move_on_drop;
+                        for target in self.w.orgs.values().filter_map(|w| w.drop_target.as_ref()) {
+                            target.set_move_on_drop(move_on_drop);
+                        }
                         if !self.c.read(cx).is_interaction_busy() {
                             let ids: Vec<Uuid> = self
                                 .w
@@ -1181,7 +1188,7 @@ impl AppRuntime {
         let close_owner = owner.clone();
         let drop_slot = Rc::new(RefCell::new((None, None)));
         let drop_in = Rc::clone(&drop_slot);
-        let desktop = self.c.read(cx).paths().desktop_root.clone();
+        let move_on_drop = self.c.read(cx).state().extensions.move_on_drop;
         let build = move |win: &mut Window, wc: WinCtx, cx: &mut App| {
             if let Some(h) = wc.hwnd {
                 init_cloaked_popup(h, rect, wc.dark, !qhide, |h| {
@@ -1192,8 +1199,13 @@ impl AppRuntime {
                     } else {
                         DropEffect::Move
                     };
-                    match DropTargetRegistration::register_gpui_drawer(h, effect, desktop.clone()) {
+                    match DropTargetRegistration::register_gpui_drawer(
+                        h,
+                        effect,
+                        tuckpane_core::engine::DropValidator::is_executable_extension,
+                    ) {
                         Ok(reg) => {
+                            reg.set_move_on_drop(move_on_drop);
                             let rx = reg.events();
                             *drop_in.borrow_mut() = (Some(reg), Some(rx));
                         }
