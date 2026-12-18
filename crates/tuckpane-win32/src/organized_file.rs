@@ -30,6 +30,10 @@ fn stamp(time: FILETIME) -> u64 {
 }
 
 impl FileIdentity {
+    /// Folder timestamps change whenever children are added or removed.
+    pub fn same_object(self, other: Self) -> bool {
+        (self.volume, self.index, self.created) == (other.volume, other.index, other.created)
+    }
     pub fn read(path: &Path) -> io::Result<Self> {
         Self::from_file(&open(path, false)?)
     }

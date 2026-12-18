@@ -1935,7 +1935,14 @@ impl AppController {
             };
             for e in entries.flatten() {
                 let name = e.file_name().to_string_lossy().into_owned();
-                if DesktopUpdateMatchRules::is_ignored_desktop_name(Some(&name)) {
+                // An entry folder is never a software-update payload, even
+                // when an old drawer contains a directory with matching links.
+                if (!is_public
+                    && name.eq_ignore_ascii_case(AppPaths::DRAWER_FOLDER)
+                    && (self.state.extensions.desktop_drawer_folder
+                        || self.paths.local_root.join("drawer-picker.json").is_file()))
+                    || DesktopUpdateMatchRules::is_ignored_desktop_name(Some(&name))
+                {
                     continue;
                 }
                 let p = e.path();

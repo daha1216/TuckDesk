@@ -60,6 +60,7 @@ cargo run --release -p tuckpane-app -- --sandbox-demo --theme dark --capture-con
 ```powershell
 ./packaging/Verify-Interactions.ps1 -Executable ./dist/TuckDesk/TuckDesk.exe -Destination ./shots-windows -Cycles 2
 ./packaging/Verify-AutoOrganize.ps1 -Executable ./dist/TuckDesk/TuckDesk.exe -Destination ./shots-auto
+./packaging/Verify-DrawerPicker.ps1 -Executable ./dist/TuckDesk/TuckDesk.exe -Destination ./shots-picker
 ```
 
 自动收纳验证使用隔离的下载目录和自选目录，调用设置页的预览、保存、立即整理、暂停和撤销操作。脚本会核对文件内容、快捷方式目标和保存的规则，并实际等待后台任务运行。测试中途改写一个文件，确保稳定时间重新计满 30 秒。检查结果保存在 `shots/auto.csv`。

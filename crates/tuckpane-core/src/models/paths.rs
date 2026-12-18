@@ -27,6 +27,7 @@ macro_rules! path_getters {
     };
 }
 impl AppPaths {
+    pub const DRAWER_FOLDER: &'static str = "TuckDesk 抽屉";
     pub const PRODUCT_DIR_NAME: &'static str = "TuckPane";
     pub const LEGACY_PRODUCT_DIR_NAME: &'static str = "GlassFolder";
     pub const TEST_ROOT_ENV: &'static str = "TUCKPANE_TEST_ROOT";

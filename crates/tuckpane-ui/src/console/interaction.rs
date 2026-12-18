@@ -146,10 +146,22 @@ impl Render for InteractionPage {
             &self.drop_pill,
             move |index, _, cx| ctrl.update(cx, |c, cx| c.set_move_on_drop(index == 1, cx)),
         );
+        let ctrl = self.controller.clone();
+        let picker_row = setting_switch_row(
+            t, "inter-picker-folder",
+            p.tr("在桌面显示「TuckDesk 抽屉」", "Show “TuckDesk 抽屉” on the desktop", "デスクトップに「TuckDesk 抽屉」を表示"),
+            Some(p.tr(
+                "在其他软件的「打开」窗口进入此文件夹，按抽屉名称选择原文件。关闭后只移除自动创建的入口。",
+                "Browse drawers in other apps’ Open dialogs. Turning this off removes only generated shortcuts.",
+                "他のアプリの「開く」から引き出し内のファイルを選べます。オフにすると生成したショートカットのみ削除します。",
+            ).into()),
+            c.state().extensions.desktop_drawer_folder, c.is_state_write_protected(),
+            move |enabled, _, cx| ctrl.update(cx, |c, cx| c.mutate_state(cx, |s| s.extensions.desktop_drawer_folder = *enabled)),
+        );
         let card_drop = p.card(
             Ic::FolderOpen,
             p.tr("文件拖放", "File drops", "ファイルのドラッグ＆ドロップ"),
-            [any(drop_row)],
+            [any(drop_row), any(picker_row)],
         );
 
         let r_ch = p.tsl(

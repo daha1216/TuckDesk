@@ -5,6 +5,7 @@ mod capture;
 mod documents;
 mod file_drag;
 mod personalization;
+mod picker;
 mod reminders;
 use gpui_kit::{
     AnyWindowHandle, App, AppContext as _, AsyncApp, Bounds, Context, Entity, Global, Pixels,
@@ -115,6 +116,7 @@ structs! {
         wall_loaded: bool, disp_gen: u64, bd_sig: Option<BackdropSig>,
         dv: Option<DesktopIconView>, tray: Option<TrayHost>, shell: Option<ShellBroadcastMonitor>,
  last_lang: Option<AppLanguage>,
+        picker: picker::PickerSync,
         last_auto_sync_desktop: Option<bool>,
         topo_save_ep: u64, saving_auto_topology: bool, last_layout_sig: Option<u64>,
  _mouse: Option<DesktopMouseHook>, station_wake_tx: Option<Tx<()>>,
@@ -719,6 +721,7 @@ impl AppRuntime {
             AppEvent::DrawerAppearanceChanged(_) => self.sync_backdrops(cx),
             AppEvent::RemindersChanged => self.arm_reminders(cx),
             AppEvent::OrganizersCreated(ids) => {
+                self.sync_picker(cx);
                 let ds = collect_core_displays();
                 for &id in ids {
                     self.ensure_drawer_open(id, &ds, cx);
@@ -753,6 +756,7 @@ impl AppRuntime {
                         self.sync_desktop_reconciler(cx);
                     }
                     if matches!(ev, AppEvent::StateChanged) {
+                        self.sync_picker(cx);
                         let move_on_drop = self.c.read(cx).state().extensions.move_on_drop;
                         for target in self.w.orgs.values().filter_map(|w| w.drop_target.as_ref()) {
                             target.set_move_on_drop(move_on_drop);
@@ -1133,6 +1137,7 @@ impl AppRuntime {
         self.open_org_window(&org, index, ds, cx);
     }
     fn sync_org_windows(&mut self, cx: &mut Cx<'_>) {
+        self.sync_picker(cx);
         let roots: Vec<_> = self.rd(cx, |c| c.root_organizers().into_iter().cloned().collect());
         let want: HashSet<_> = roots.iter().map(|o| o.id).collect();
         let stale: Vec<_> = self

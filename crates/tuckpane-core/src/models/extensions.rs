@@ -28,6 +28,8 @@ pub struct LocalExtensions {
     /// Windows file drops onto an ordinary drawer. Other imports have their own rules.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub move_on_drop: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub desktop_drawer_folder: bool,
     pub restored_dock_ids: BTreeSet<Uuid>,
     /// Most recent successful destinations, never the selected file paths.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -101,6 +103,8 @@ fn transfer_choice_round_trips_outside_v16_and_old_records_default_to_no_overrid
     let old: ExtensionRecord = serde_json::from_slice(&legacy).unwrap();
     assert!(old.extensions.organize_transfers.is_empty());
     assert!(!old.extensions.move_on_drop);
+    assert!(!old.extensions.desktop_drawer_folder);
+    state.extensions.desktop_drawer_folder = true;
     assert!(!String::from_utf8_lossy(&legacy).contains("MoveOnDrop"));
     state.extensions.move_on_drop = true;
     let policy = OrganizeTransfer {
@@ -128,6 +132,7 @@ fn transfer_choice_round_trips_outside_v16_and_old_records_default_to_no_overrid
     );
     assert!(decoded.extensions.scheduled_drawers.contains(&id));
     assert!(decoded.extensions.move_on_drop);
+    assert!(decoded.extensions.desktop_drawer_folder);
 }
 
 fn normalize_radii(values: [f64; 4]) -> [f64; 4] {

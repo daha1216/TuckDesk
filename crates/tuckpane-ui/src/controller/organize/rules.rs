@@ -248,6 +248,22 @@ fn checked_pair(
         Ok(canonical)
     };
     let (from, to) = (checked(src)?, checked(target)?);
+    if paths.local_root.join("drawer-picker.json").is_file() {
+        let picker = paths.desktop_root.join(AppPaths::DRAWER_FOLDER);
+        if normalize_lookup_key(src) == normalize_lookup_key(&picker)
+            || picker
+                .canonicalize()
+                .is_ok_and(|p| normalize_lookup_key(&from) == normalize_lookup_key(&p))
+        {
+            return Err(tr(
+                lang,
+                "请选择抽屉入口以外的来源。",
+                "Choose a source outside the drawer shortcuts folder.",
+                "引き出しのショートカット以外の場所を選択してください。",
+            )
+            .into());
+        }
+    }
     if paths_overlap(src, target) || paths_overlap(&from, &to) {
         return Err(tr(
             lang,
